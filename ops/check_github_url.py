@@ -92,10 +92,19 @@ def main():
         return 1
 
     checks = [(SUBMISSION, f"{subpath}/", first_line)]
-    for vname in ("autopipe", "visual", "ultralean"):
+    for vname in ("v64-deep", "bet1-autopipe", "bet2-visual", "bet3-pubwrite", "bet4-minimal", "bet5-doctor"):
         vdir = ROOT / ".tmp/variants" / vname
         if vdir.is_dir():
-            vurl = (vdir / "GITHUB_URL.txt").read_text(encoding="utf-8").splitlines()[0].strip()
+            vlines = [ln.strip() for ln in (vdir / "GITHUB_URL.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if len(vlines) != 1:
+                print(f"PUBLIC FAIL: variants/{vname}/GITHUB_URL.txt must be a single line, got {len(vlines)}")
+                return 1
+            vurl = vlines[0]
+            vblob = f"https://github.com/{owner}/{repo}/blob/{branch}/variants/{vname}/SKILL.md"
+            vbstatus, _ = fetch_public(vblob)
+            if vbstatus != 200:
+                print(f"PUBLIC FAIL: {vblob} returned HTTP {vbstatus} without login")
+                return 1
             checks.append((vdir, f"variants/{vname}/", vurl))
 
     summaries = []

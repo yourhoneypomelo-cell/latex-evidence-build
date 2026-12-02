@@ -1,4 +1,4 @@
-# `latex-evidence-build` (v6.3) — Scientific LaTeX Authoring, Compilation & Verification Skill
+# `latex-evidence-build` (v6.5) — Scientific LaTeX Authoring, Compilation & Verification Skill
 
 A portable, model-agnostic Harbor Skill for scientific LaTeX authoring, bilingual academic writing, template migration, multi-error root-cause compilation diagnosis, typography & numerical verification, and zero-fail reproducible provenance delivery (`Writing 13 · LaTeX writing and compilation`).
 
@@ -81,4 +81,4 @@ Expected calibration build output: exit code `0`, `compiled` status (`passes=3, 
 
 - **Missing proprietary assets or permission-blocked mounts**: The Skill intentionally refuses to substitute a publisher-mandated `\documentclass` or fabricate missing data; when a class, font, source datum, or writable target is unavailable, it records the gap under the 4-part `uncertainty` schema (`missing_materials` / `conflicts_needing_human_confirmation` / `undeterminable` / `run_failures`) and delivers an honest `status: "partial"` result.
 - **Scanned PDFs & visual semantics**: Text extraction (`pdftotext`) cannot read rasterized scans without OCR (`pdftoppm -r 250` + `tesseract --psm 6`) or multimodal inspection; 150-dpi `previews/page-*.png` are always emitted for visual review.
-- **Maintenance**: Version `6.3` (UTF-8 text-only bundle, zero symlinks, zero credentials, MIT licensed). See [`RUBRIC_CHECKLIST.md`](RUBRIC_CHECKLIST.md) for the full 100-point self-audit rubric, root-cause taxonomy, and local multi-model benchmark summary.
+- **Maintenance**: Version `6.5` (UTF-8 text-only bundle, zero symlinks, zero credentials, MIT licensed). See [`RUBRIC_CHECKLIST.md`](RUBRIC_CHECKLIST.md) for the full 100-point self-audit rubric, root-cause taxonomy, and local multi-model benchmark summary.

@@ -519,6 +519,53 @@ class TestV5Upgrades(unittest.TestCase):
             self.assertEqual(tb_fail.returncode, 2)
             self.assertEqual((out / "build/manuscript.pdf").read_bytes(), good_pdf_bytes)
 
+    def test_v64_dup_heading_seed_stale_number_and_twocol_span_fig(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp, work, out = root / "input", root / "app/work", root / "app/output"
+            (inp / "paper/sec").mkdir(parents=True)
+            (inp / "case.json").write_text(json.dumps({"case_id": "V64-01", "output_contract": ["case_id"]}), encoding="utf-8")
+            (inp / "paper/main.tex").write_text(
+                "\\documentclass{article}\n\\begin{document}\n\\section{Results}\n\\input{sec/res}\n\\section{Discussion}\n\\input{sec/disc}\n\\end{document}\n",
+                encoding="utf-8",
+            )
+            (inp / "paper/sec/res.tex").write_text("\\section{Results}\nGain was 29.5\\%.\n", encoding="utf-8")
+            (inp / "paper/sec/disc.tex").write_text("Our earlier 29.5\\% gain confirms the trend.\n", encoding="utf-8")
+            ri = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "deliver.py"), "init",
+                 "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--out", str(out)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(ri.returncode, 0, ri.stderr)
+            init_j = json.loads(ri.stdout)
+            self.assertTrue(any("duplicate \\section{Results}" in s and "delete ONLY the child" in s for s in init_j["starter_static_issues"]), init_j)
+            self.assertTrue(init_j.get("compile_diagnostics_seed"), init_j)
+
+            # Edit ONLY res.tex (29.5 -> 23.1), leaving 29.5 stale in disc.tex -> detect_cross_section_stale_numbers must catch it!
+            (work / "paper/sec/res.tex").write_text("Gain was 23.1\\%.\n", encoding="utf-8")
+            import deliver as _deliv
+            stale = _deliv.detect_cross_section_stale_numbers(inp / "paper", work / "paper")
+            self.assertTrue(any("29.5" in w and "sec/disc.tex" in w for w in stale), stale)
+
+        # Two-column single-column dual-panel figure check
+        bad_fig = "\\documentclass[twocolumn]{article}\\begin{document}\\begin{figure}[t]\\includegraphics{a.png}\\includegraphics{b.png}\\end{figure}\\end{document}"
+        self.assertTrue(list(proof_contract.two_column_dual_panel_findings(bad_fig)))
+        good_fig = bad_fig.replace("\\begin{figure}", "\\begin{figure*}").replace("\\end{figure}", "\\end{figure*}")
+        self.assertEqual(list(proof_contract.two_column_dual_panel_findings(good_fig)), [])
+
+    def test_v65_bib_syntax_lint_in_proof_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "refs.bib").write_text(
+                "@article{K1, title={A & B}, year={2025}}\n@article{K1, title={Dup}, year={2025}}\n",
+                encoding="utf-8",
+            )
+            hits = list(proof_contract.bib_syntax_findings(p))
+            self.assertTrue(any("duplicate key 'K1'" in h for h in hits), hits)
+            self.assertTrue(any("unescaped '&'" in h for h in hits), hits)
+            (p / "refs.bib").write_text("@article{K1, title={A \\& B}, year={2025}}\n", encoding="utf-8")
+            self.assertEqual(list(proof_contract.bib_syntax_findings(p)), [])
+
         # biblatex + bibliographystyle hygiene check
         bad_bib = "\\usepackage{biblatex}\\bibliographystyle{plain}\\begin{document}\\end{document}"
         self.assertTrue(list(proof_contract.natbib_biblatex_hygiene_findings(bad_bib)))

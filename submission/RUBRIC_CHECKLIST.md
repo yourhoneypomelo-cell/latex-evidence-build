@@ -1,4 +1,4 @@
-# Reusable Self-Audit Rubric, Diagnostic Taxonomy & Local Benchmark Summary (`latex-evidence-build` v6.3)
+# Reusable Self-Audit Rubric, Diagnostic Taxonomy & Local Benchmark Summary (`latex-evidence-build` v6.5)
 
 > Note for automated agents: do **not** read this file during runtime execution—it is a human-reviewer and ecosystem-reuse artifact supporting reproducibility, quality auditing, and open-source adoption.
 

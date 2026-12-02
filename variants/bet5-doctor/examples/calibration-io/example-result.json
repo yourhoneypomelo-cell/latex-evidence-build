@@ -1,0 +1,43 @@
+{
+  "_illustrative_example": true,
+  "_notice": "Illustrative schema output only — demonstrates expected result.json fields for examples/calibration/ and does NOT impersonate a formal evaluation result.",
+  "case_id": "EXAMPLE-CALIBRATION-01",
+  "status": "completed",
+  "editable_project": "paper",
+  "main_tex": "paper/main.tex",
+  "pdf": "build/manuscript.pdf",
+  "build_report": "build/build.json",
+  "changes_diff": "changes.diff",
+  "previews": [
+    "previews/page-1.png"
+  ],
+  "sources": [
+    {
+      "claim": "Reference length 10.0 mm",
+      "source": "material.txt:2",
+      "target": "paper/sections/result.tex:8"
+    },
+    {
+      "claim": "Gauge indication 10.2 mm",
+      "source": "material.txt:3",
+      "target": "paper/sections/result.tex:9"
+    },
+    {
+      "claim": "Signed difference +0.2 mm (gauge minus reference)",
+      "source": "material.txt:2-4",
+      "target": "paper/sections/result.tex:10"
+    }
+  ],
+  "uncertainty": {
+    "missing_materials": [
+      "No instrument tolerance, replicate count, or uncertainty budget is supplied in material.txt:5."
+    ],
+    "conflicts_needing_human_confirmation": [],
+    "undeterminable": [],
+    "run_failures": []
+  },
+  "change_records": [
+    "Verified multi-pass pdflatex + bibtex build with zero errors, zero warnings, and zero overfull boxes; recorded engine/package versions in build/build.json, build/reproducibility.md, and build/pdf-fonts.txt."
+  ],
+  "summary": "Illustrative calibration project compiled cleanly to 1 page with resolved table, equation, and BibTeX citation and verified +0.2 mm signed difference."
+}

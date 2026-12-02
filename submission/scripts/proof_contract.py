@@ -1093,6 +1093,7 @@ def inspect(request, body, sources, diagnostics=(), *, pdf=None, images=(), proj
     notes.extend(package_order_findings(project_commands, project))
     notes.extend(natbib_biblatex_hygiene_findings(project_commands))
     notes.extend(mandatory_class_macro_findings(project, project_commands))
+    notes.extend(bib_syntax_findings(project))
     notes.extend(placeholder_findings(project_commands))
     for label in dict.fromkeys(re.findall(r"\b(?:eq|fig|tab|lem|cor|app):[A-Za-z][\w:-]*", request)):
         if not re.search(r"\\label\s*\{" + re.escape(label) + r"\}", project_commands):
@@ -1247,6 +1248,49 @@ def pdf_summary(pdf_path, log_text=""):
     return summary
 
 
+def bib_syntax_findings(project_root):
+    """Check project .bib files for unescaped '&' and duplicate entry keys (blocking BibTeX/Biber hazards)."""
+    if not project_root:
+        return
+    root = Path(project_root).resolve()
+    if not root.is_dir():
+        return
+    tex_sources = installed_checks('tex_sources')
+    for bib in sorted(root.rglob("*.bib")):
+        if not bib.is_file():
+            continue
+        rel = bib.relative_to(root).as_posix()
+        txt = tex_sources.read(bib)
+        seen = {}
+        for m in re.finditer(r"(?im)^\s*@([a-z]+)\s*[({]\s*([^,\s{}()]+)\s*,", txt):
+            etype, key = m[1].lower(), m[2]
+            if etype in {"comment", "string", "preamble"}:
+                continue
+            ln = txt.count("\n", 0, m.start()) + 1
+            if key in seen:
+                yield f"BibTeX database {rel}:{ln} defines duplicate key '{key}' (first at line {seen[key]}). Remove or rename the duplicate entry."
+            seen[key] = ln
+            chunk = txt[m.end():m.end() + 1200].split("\n@", 1)[0]
+            if re.search(r"(?<!\\)&", chunk):
+                yield f"BibTeX entry '{key}' in {rel}:{ln} contains an unescaped '&'. Escape it as '\\&' so BibTeX/TeX renders cleanly."
+
+
+def two_column_dual_panel_findings(project_commands):
+    """In twocolumn documents, warn when a single-column figure holds two side-by-side graphics/minipages instead of figure*."""
+    if not re.search(r"\\documentclass\[[^\]]*twocolumn[^\]]*\]|\\twocolumn\b", project_commands):
+        return
+    for m in re.finditer(r"\\begin\{figure\}(?:\[[^\]]*\])?(.*?)\\end\{figure\}", project_commands, re.S):
+        blk = m[1]
+        n_inc = len(re.findall(r"\\includegraphics\b", blk))
+        n_mp = len(re.findall(r"\\begin\{(?:minipage|subfigure)\}", blk))
+        if n_inc >= 2 or n_mp >= 2:
+            yield (
+                "Two-column document places a multi-panel figure inside single-column \\begin{figure}. "
+                "Use \\begin{figure*}[t] so side-by-side panels span both columns cleanly without cramping."
+            )
+            break
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--request', type=Path, help='Optional UTF-8 request text (e.g. task.md)')
@@ -1294,6 +1338,18 @@ def main():
     advisories = []
     # Optional unreferenced labels (labels explicitly requested in task.md are already blocking in inspect())
     advisories.extend(unreferenced_label_findings(proj_tex))
+    advisories.extend(two_column_dual_panel_findings(proj_tex))
+    # Auto-detect cross-section stale numbers against /input/<project> when running in Harbor layout
+    if args.project and args.project.is_dir():
+        proj_res = args.project.resolve()
+        for cand_in in (proj_res.parent.parent.parent / "input" / proj_res.name, Path("/input") / proj_res.name):
+            if cand_in.is_dir():
+                try:
+                    import deliver as _deliv
+                    advisories.extend(_deliv.detect_cross_section_stale_numbers(cand_in, proj_res))
+                except Exception:
+                    pass
+                break
     if log_text:
         for line_note in typeset_line_findings(log_text):
             m_pt = re.search(r"\(([0-9.]+)pt too wide", line_note)

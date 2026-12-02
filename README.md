@@ -1,12 +1,16 @@
-# `latex-evidence-build` (v6.3) — Scientific LaTeX Authoring, Compilation & Verification Skill
+# `latex-evidence-build` (v6.5) — Scientific LaTeX Authoring, Compilation & Verification Skill
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 `latex-evidence-build` 是一个面向 **Bohrium Playground · 写作13｜LaTeX 写作与编译**（`product-arena-07-865de7e4`）并可独立复用于任意支持 Agent Skills 的框架（DeepSeek Harness / Claude Code / Codex / Antigravity）的科研 LaTeX 写作、源数据统计审计、多错误根因编译诊断、双语学术校对与可复现交付 Skill。
 
-**主推提交的旗舰 Skill 本体即为 [`submission/`](submission/) 目录**（入口 [`submission/SKILL.md`](submission/SKILL.md)，人类使用与复用手册 [`submission/README.md`](submission/README.md)，100 分自查评分表与本地对照基准摘要 [`submission/RUBRIC_CHECKLIST.md`](submission/RUBRIC_CHECKLIST.md)）。同时提供 2 个正交架构变体目录：
-- [`variants/autopipe/`](variants/autopipe/)：超精炼 3 步确定性流水线变体（强引导、零方差、内置 `deliver.py sync` 零丢失快照与严格抛光步数上限）
-- [`variants/visual/`](variants/visual/)：安全交付后 1 轮有界多模态视觉复核变体（先完成全量 `deliver.py finalize` 落盘，再对 `previews/page-*.png` 做至多 1 轮视觉版式复查）
+**主推提交的旗舰 Skill 本体即为 [`submission/`](submission/) 目录（v6.5）**（入口 [`submission/SKILL.md`](submission/SKILL.md)，人类使用与复用手册 [`submission/README.md`](submission/README.md)，100 分自查评分表与本地对照基准摘要 [`submission/RUBRIC_CHECKLIST.md`](submission/RUBRIC_CHECKLIST.md)）。同时提供迭代基线与 5 个正交架构变体目录：
+- [`variants/v64-deep/`](variants/v64-deep/)：`v6.4` 深度迭代基线（Turn 1 重复 `\section` 与 `compile_diagnostics_seed` 预检、跨文件残留旧数字检测、双栏双图 `figure*` 检测、1–2 文件防截断保护）
+- [`variants/bet1-autopipe/`](variants/bet1-autopipe/)：超精炼 3 步线性确定性流水线变体（强引导、低方差、全套 `v6.5` 零丢失自动同步脚本）
+- [`variants/bet2-visual/`](variants/bet2-visual/)：安全交付后 1 轮有界多模态视觉复核变体（先完成 `deliver.py finalize` 全量落盘，再对 `previews/page-*.png` 做至多 1 轮视觉版式复查）
+- [`variants/bet3-pubwrite/`](variants/bet3-pubwrite/)：期刊级学术写作、双语一致与深度溯源专精变体（写前受众/体裁/证据契约、`file:line/page/row` 全链路溯源与四分桶不确定性）
+- [`variants/bet4-minimal/`](variants/bet4-minimal/)：前沿强模型高自主极简变体（去仪式化直写直编，保留 `texbuild.py` 0 错自动同步 `/app/output` 安全网与 `proof_contract.py` 硬检）
+- [`variants/bet5-doctor/`](variants/bet5-doctor/)：极限编译诊疗与严格模板迁移专精变体（Turn 1 前置 `--diagnose` 多错误根因普查 + 内嵌 15 类常见 LaTeX 故障速查矩阵）
 
 ## 核心能力（六大方向）
 

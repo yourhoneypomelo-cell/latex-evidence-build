@@ -1,0 +1,20 @@
+{
+  "_illustrative_example": true,
+  "_notice": "Illustrative Harbor interface example only — NOT a formal competition test case or answer.",
+  "case_id": "EXAMPLE-CALIBRATION-01",
+  "title": "Single-point calibration table repair and reproducible pdfLaTeX build (illustrative example)",
+  "output_contract": [
+    "case_id",
+    "status",
+    "editable_project",
+    "main_tex",
+    "pdf",
+    "build_report",
+    "changes_diff",
+    "previews",
+    "sources",
+    "uncertainty",
+    "change_records",
+    "summary"
+  ]
+}

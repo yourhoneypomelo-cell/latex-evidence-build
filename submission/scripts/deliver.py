@@ -450,7 +450,80 @@ def static_starter_issues(project_dir, main_rel):
             if hpos != -1 and apos != -1 and hpos < apos:
                 ln = pre.count("\n", 0, hpos) + 1
                 issues.append(f"{rel}:{ln}: hyperref loaded before amsmath — move \\usepackage[hidelinks]{{hyperref}} after amsmath")
+            # Detect duplicate \section{Title} repeated at top of an \input child file
+            for sm in re.finditer(r"\\section\*?\{([^{}]+)\}\s*\\(?:input|include)\{([^{}]+)\}", vis):
+                sec_title = sm.group(1).strip()
+                child_raw = sm.group(2).strip()
+                child_rel = child_raw if child_raw.endswith(".tex") else child_raw + ".tex"
+                child_p = project_dir / child_rel
+                if child_p.is_file():
+                    cvis = visible(read(child_p))
+                    cm = re.search(r"\\section\*?\{" + re.escape(sec_title) + r"\}", cvis)
+                    if cm:
+                        parent_ln = vis.count("\n", 0, sm.start()) + 1
+                        child_ln = cvis.count("\n", 0, cm.start()) + 1
+                        issues.append(
+                            f"{child_rel}:{child_ln}: duplicate \\section{{{sec_title}}} repeats {rel}:{parent_ln} — delete ONLY the child heading (keep {rel}:{parent_ln})"
+                        )
     return issues[:20]
+
+
+def build_compile_diagnostics_seed(starter_issues):
+    """Turn static starter issues into structured file:line diagnostic seed records for result.json."""
+    seed = []
+    for item in starter_issues:
+        m = re.match(r"^([^:\s]+:\d+):\s*(.+)$", item)
+        if m:
+            seed.append({"file_line": m[1], "root_cause": m[2], "fix": "Verify and update after editing"})
+    return seed
+
+
+def detect_cross_section_stale_numbers(proj_in, proj_out):
+    """Detect decimal numbers replaced in one edited .tex file that still survive untouched in another .tex file."""
+    if not proj_in or not proj_in.is_dir() or not proj_out or not proj_out.is_dir():
+        return []
+    dec_re = re.compile(r"(?<![A-Za-z0-9.])(\d+\.\d+)(?!\d)")
+    removed_nums = {}
+    out_tex = {}
+    for p in sorted(proj_out.rglob("*.tex")):
+        if SKIP_DIRS.intersection(p.relative_to(proj_out).parts):
+            continue
+        rel = p.relative_to(proj_out).as_posix()
+        cur_txt = visible(read(p))
+        out_tex[rel] = cur_txt
+        orig_p = proj_in / rel
+        if not orig_p.is_file():
+            continue
+        orig_txt = visible(read(orig_p))
+        if orig_txt == cur_txt:
+            continue
+        diff = list(difflib.unified_diff(orig_txt.splitlines(), cur_txt.splitlines(), n=0))
+        minus_nums = set()
+        plus_nums = set()
+        for ln in diff:
+            if ln.startswith("---") or ln.startswith("+++"):
+                continue
+            if ln.startswith("-"):
+                minus_nums.update(dec_re.findall(ln[1:]))
+            elif ln.startswith("+"):
+                plus_nums.update(dec_re.findall(ln[1:]))
+        if plus_nums:
+            for num in sorted(minus_nums - plus_nums):
+                if num in {"0.0", "0.00", "0.5", "1.0", "1.00", "2.0"}:
+                    continue
+                removed_nums.setdefault(num, []).append(rel)
+    warnings = []
+    for num, edited_rels in sorted(removed_nums.items()):
+        for rel, txt in sorted(out_tex.items()):
+            if rel in edited_rels:
+                continue
+            for lno, line in enumerate(txt.splitlines(), 1):
+                if re.search(rf"(?<![A-Za-z0-9.]){re.escape(num)}(?!\d)", line):
+                    warnings.append(
+                        f"Stale number '{num}' was replaced in {', '.join(edited_rels)} but still appears in {rel}:{lno} — check cross-section sync."
+                    )
+                    break
+    return warnings[:10]
 
 
 def cmd_init(args):
@@ -526,6 +599,7 @@ def cmd_init(args):
         "input_files": input_files[:60],
         "mandatory_class_macros": mandatory_macros,
         "starter_static_issues": starter_issues,
+        "compile_diagnostics_seed": build_compile_diagnostics_seed(starter_issues),
         "constraints": case_data.get("constraints"),
         "available_tools": {k: v for k, v in available_tools.items() if v},
         "missing_tools": [k for k, v in available_tools.items() if not v],
@@ -681,6 +755,7 @@ def cmd_finalize(args):
     diff_path = out_root / "changes.diff"
     diff_path.write_text(diff_text, encoding="utf-8")
     delivered["changes_diff"] = "changes.diff"
+    stale_num_warnings = detect_cross_section_stale_numbers(proj_in, out_proj)
 
     clock = session_clock_status(work_root)
     existing_pngs = sorted(p.name for p in (out_root / "previews").glob("page-*.png")) if (out_root / "previews").is_dir() else []
@@ -716,12 +791,20 @@ def cmd_finalize(args):
         except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
             pass
 
+    blocking_issues = []
+    if handoff_report and handoff_report.get("status") == "invalid":
+        blocking_issues.extend(handoff_report.get("errors") or ["Invalid result.json"])
+    if source_audit_report and source_audit_report.get("issues"):
+        blocking_issues.extend(source_audit_report["issues"])
     payload = {
-        "status": "delivered",
+        "status": "delivered" if not blocking_issues else "delivered_with_issues",
+        "final_verdict": "READY" if not blocking_issues else "FIX_BLOCKING_ISSUES",
+        "blocking_issues": blocking_issues,
         "delivered": delivered,
         "diff_changed_files": changed_files,
         "previews_count": len(pngs),
         "clock": clock,
+        "cross_section_stale_numbers": stale_num_warnings,
         "run_failures": run_failures,
         "handoff": handoff_report,
         "source_audit": source_audit_report,
