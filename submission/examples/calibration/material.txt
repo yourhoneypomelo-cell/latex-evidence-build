@@ -1,0 +1,5 @@
+Illustrative input only. Example Laboratory, single-point length check, 2026.
+Reference length: 10.0 mm.
+Gauge indication: 10.2 mm.
+Define signed difference as gauge indication minus reference length.
+No tolerance, replicates or uncertainty budget is supplied.

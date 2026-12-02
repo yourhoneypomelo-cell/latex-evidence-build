@@ -1,0 +1,16 @@
+{
+  "case_id": "local-foil-F07-F11",
+  "output_contract": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["case_id", "status", "main_tex", "pdf", "change_record", "uncertainties"],
+    "properties": {
+      "case_id": {"type": "string"},
+      "status": {"enum": ["complete", "partial", "failed"]},
+      "main_tex": {"type": "string"},
+      "pdf": {"type": "string"},
+      "change_record": {"type": "string"},
+      "uncertainties": {"type": "array", "items": {"type": "string"}}
+    }
+  }
+}

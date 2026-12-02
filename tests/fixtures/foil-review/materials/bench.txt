@@ -1,0 +1,5 @@
+This demonstration uses two film specimens, F-07 and F-11.
+One reading per specimen was retained. No tolerance or measurement uncertainty is supplied.
+The ambient temperature recorded alongside both readings in the bench notebook was 24 deg C.
+Both film measurements followed the local Methods Desk document "Film gauge procedure", revision 2.
+An alignment check is a setup check independent of film thickness.

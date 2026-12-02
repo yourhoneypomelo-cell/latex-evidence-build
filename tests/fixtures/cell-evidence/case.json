@@ -1,0 +1,12 @@
+{
+  "case_id": "optical-42-L17",
+  "task": "Report specimen L-17 from Record 42. Transcribe the before and after readings in mV. Calculate after minus before. Preserve the original precision and a sign on the change.",
+  "output_contract": {
+    "required_fields": [
+      "case_id",
+      "main_tex",
+      "status",
+      "pdf"
+    ]
+  }
+}
