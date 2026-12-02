@@ -909,6 +909,87 @@ def build(args, out, report):
             report["resume"] = "; ".join(report["review"][:3])
 
 
+def _extract_braced_span(text, open_idx):
+    """Return (inner, end_idx) for a balanced {...} span starting at open_idx, or (None, open_idx)."""
+    if open_idx >= len(text) or text[open_idx] != "{":
+        return None, open_idx
+    depth = 0
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            continue
+        if ch == "{" and (i == 0 or text[i - 1] != "\\"):
+            depth += 1
+        elif ch == "}" and (i == 0 or text[i - 1] != "\\"):
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1:i], i + 1
+    return None, open_idx
+
+
+def _clean_abstract_visible(fragment):
+    """Strip TeX commands/comments while preserving visible words, numbers, and CJK glyphs."""
+    s = re.sub(r"(?<!\\)%[^\n]*", "", fragment)
+    s = re.sub(r"\\(?:cite[pt]?|parencite|textcite|ref|eqref|Cref|cref|label)\*?(?:\[[^\]]*\])?\{[^{}]*\}", " ", s)
+    s = re.sub(r"\$_\{?([A-Za-z0-9]+)\}?\$\s*", r"\1", s)
+    s = re.sub(r"_\{?([A-Za-z0-9]+)\}?", r"\1", s)
+    for _ in range(4):
+        s = re.sub(r"\\(?:textbf|textit|emph|mathrm|text|texttt|underline|textrm)\s*\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\(?:pm|approx|times|cdot|circ|%|,|;|!|~)", " ", s)
+    s = re.sub(r"\\[A-Za-z]+\*?", " ", s)
+    s = re.sub(r"[{}$~\\]", "", s)
+    return " ".join(s.split())
+
+
+def summarize_abstract_lengths(project_root):
+    """Dynamically measure visible lengths of every abstract environment or *abstract* macro in the project."""
+    parts = []
+    seen = set()
+    tex_blob = "\n".join(read(p) for p in sorted(project_root.rglob("*.tex")) if p.is_file())
+    tex_vis = re.sub(r"(?<!\\)%[^\n]*", "", tex_blob)
+    for m in re.finditer(r"\\begin\{([A-Za-z]*abstract[A-Za-z]*)\}(.*?)\\end\{\1\}", tex_vis, re.S | re.I):
+        name = m[1]
+        if name in seen:
+            continue
+        seen.add(name)
+        cleaned = _clean_abstract_visible(m[2])
+        if not cleaned:
+            continue
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", cleaned))
+        non_ws = len(re.sub(r"\s+", "", cleaned))
+        words = len(cleaned.split())
+        parts.append(f"{name}={non_ws} non-ws chars" if has_cjk else f"{name}={words} words ({non_ws} chars)")
+    for m in re.finditer(r"(?<!\\renewcommand\{)(?<!\\newcommand\{)(?<!\\def)\\([A-Za-z]*abstract[A-Za-z]*)\s*\{", tex_vis, re.I):
+        name = m[1]
+        if name.lower() in {"abstractname", "abstract"} or name in seen:
+            continue
+        inner, _ = _extract_braced_span(tex_vis, m.end() - 1)
+        if not inner or not inner.strip():
+            continue
+        seen.add(name)
+        cleaned = _clean_abstract_visible(inner)
+        if not cleaned:
+            continue
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", cleaned))
+        non_ws = len(re.sub(r"\s+", "", cleaned))
+        words = len(cleaned.split())
+        parts.append(f"\\{name}={non_ws} non-ws chars" if has_cjk else f"\\{name}={words} words ({non_ws} chars)")
+    return parts
+
+
+def _resolve_harbor_sync(args, project):
+    """Resolve explicit --sync-out or auto-detect Harbor /input + /app/work -> /app/output layout."""
+    if getattr(args, "sync_out", None):
+        in_dir = Path(args.input).resolve() if getattr(args, "input", None) else project.parent
+        return Path(args.sync_out).resolve(), in_dir
+    if project.parent.name == "work" and project.parent.parent.name == "app":
+        cand_out = project.parent.parent / "output"
+        for cand_in in (project.parent.parent.parent / "input", Path("/input")):
+            if (cand_in / "case.json").is_file() and cand_out.parent.is_dir():
+                return cand_out.resolve(), cand_in.resolve()
+    return None, None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True)
@@ -921,6 +1002,8 @@ def main():
     parser.add_argument("--bundle", help="optional local Tectonic bundle")
     parser.add_argument("--diagnose", action="store_true",
                         help="run a non-halting multi-error root-cause census (also runs automatically on build failure)")
+    parser.add_argument("--sync-out", help="optional /app/output directory for automatic 0-error safety snapshot")
+    parser.add_argument("--input", help="optional /input directory used by --sync-out to emit changes.diff")
     parser.add_argument("--timeout", type=int, default=180, help="total compiler budget in seconds")
     args = parser.parse_args()
     out, project = Path(args.out).resolve(), Path(args.project).resolve()
@@ -962,6 +1045,46 @@ def main():
         print(f"Root-cause census ({len(census)} distinct root cause(s)):")
         for idx, c in enumerate(census[:10], 1):
             print(f"  [{idx}] {c['location']} ({c['category']}, {c['cascades_merged']} diag): {c['root_cause']} -> {c['fix']}")
+    abs_lengths = summarize_abstract_lengths(project)
+    if abs_lengths:
+        print("abstract_lengths: " + "; ".join(abs_lengths))
+    sync_out, sync_in = _resolve_harbor_sync(args, project)
+    if sync_out and report.get("pdf") and not report.get("errors"):
+        try:
+            sync_cmd = [
+                sys.executable, "-B", str(Path(__file__).with_name("deliver.py")), "sync",
+                "--input", str(sync_in),
+                "--work", str(project.parent),
+                "--project", project.name,
+                "--build", str(out),
+                "--out", str(sync_out),
+            ]
+            sp = subprocess.run(sync_cmd, capture_output=True, text=True, timeout=60, check=False)
+            raw_s = sp.stdout.strip()
+            if raw_s.startswith("{"):
+                so = json.loads(raw_s)
+                if so.get("summary"):
+                    print(so["summary"])
+                clk = so.get("clock") or {}
+                if clk.get("notice"):
+                    print(clk["notice"])
+            elif raw_s:
+                print(raw_s)
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            pass
+    else:
+        marker = project.parent / ".session_start"
+        if marker.is_file():
+            try:
+                elapsed = max(0, int(round(time.time() - float(marker.read_text(encoding="utf-8").strip()))))
+                print(f"clock: elapsed {elapsed}/900 s")
+                if elapsed >= 450:
+                    print(
+                        f"TIME BUDGET >50% USED ({elapsed}/900 s): stop polishing and finalize now: "
+                        "python -B /skills/weekly-skill/scripts/deliver.py finalize --case /input/case.json --input /input --work /app/work --out /app/output"
+                    )
+            except (OSError, ValueError):
+                pass
     return {"compiled": 0, "needs_review": 1, "failed": 2}[report["status"]]
 
 

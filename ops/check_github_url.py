@@ -11,7 +11,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SUBMISSION = ROOT / "submission"
 URL_FILE = SUBMISSION / "GITHUB_URL.txt"
-LINK_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+?)(?:\.git)?/?$")
+LINK_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+?)(?:\.git)?(?:/tree/([^/\s]+)/(.+?))?/?$")
 
 
 def fetch_public(url):
@@ -63,13 +63,17 @@ def main():
     if not URL_FILE.is_file():
         print("PUBLIC FAIL: submission/GITHUB_URL.txt does not exist")
         return 1
-    first_line = URL_FILE.read_text(encoding="utf-8").splitlines()[0].strip()
+    lines = [ln.strip() for ln in URL_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(lines) != 1:
+        print(f"PUBLIC FAIL: submission/GITHUB_URL.txt must be a single line pointing to tree/main/submission, got {len(lines)} lines")
+        return 1
+    first_line = lines[0]
     m = LINK_RE.match(first_line)
     if not m:
         print(f"PUBLIC FAIL: invalid GitHub URL on line 1 of GITHUB_URL.txt: {first_line!r}")
         return 1
-    owner, repo = m[1], m[2]
-    status, zbody = fetch_public(f"https://codeload.github.com/{owner}/{repo}/zip/HEAD")
+    owner, repo, branch, subpath = m[1], m[2], m[3] or "HEAD", (m[4] or "submission").strip("/")
+    status, zbody = fetch_public(f"https://codeload.github.com/{owner}/{repo}/zip/{branch}")
     if status != 200:
         print(f"PUBLIC FAIL: archive download for {owner}/{repo} returned HTTP {status}")
         return 1
@@ -80,8 +84,15 @@ def main():
             if len(parts) == 2 and not name.endswith("/"):
                 remote_all[parts[1]] = zf.read(name).replace(b"\r\n", b"\n")
 
-    checks = [(SUBMISSION, "submission/", first_line)]
-    for vname in ("autopipe", "ultralean"):
+    # Verify raw SKILL.md directly via blob URL too (catching any 404!)
+    skill_blob = f"https://github.com/{owner}/{repo}/blob/{branch}/{subpath}/SKILL.md"
+    bstatus, _ = fetch_public(skill_blob)
+    if bstatus != 200:
+        print(f"PUBLIC FAIL: {skill_blob} returned HTTP {bstatus} without login")
+        return 1
+
+    checks = [(SUBMISSION, f"{subpath}/", first_line)]
+    for vname in ("autopipe", "visual", "ultralean"):
         vdir = ROOT / ".tmp/variants" / vname
         if vdir.is_dir():
             vurl = (vdir / "GITHUB_URL.txt").read_text(encoding="utf-8").splitlines()[0].strip()

@@ -12,7 +12,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "submission/scripts"
+SUBMISSION = ROOT / "submission"
+SCRIPTS = SUBMISSION / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(ROOT / "ops"))
 
@@ -195,6 +196,14 @@ class TestV5Upgrades(unittest.TestCase):
         good_pct = r"\[\Delta X = \frac{71.85 - 62.55}{62.55} \approx 14.9\%\]"
         self.assertEqual(list(proof_contract.quadrature_and_pct_findings(good_pct)), [])
 
+        # v6.1 regression: leading multiplier before \sqrt{...} must be included (never falsely flagged!)
+        scaled_good = r"\[\sigma_r = 1.1487 \sqrt{\left(\frac{0.73}{62.55}\right)^2 + \left(\frac{0.83}{71.85}\right)^2} \approx 0.019\]"
+        self.assertEqual(list(proof_contract.quadrature_and_pct_findings(scaled_good)), [])
+        scaled_sym = r"\[\sigma_r = R \sqrt{\left(\frac{0.73}{62.55}\right)^2 + \left(\frac{0.83}{71.85}\right)^2} \approx 0.019\]"
+        self.assertEqual(list(proof_contract.quadrature_and_pct_findings(scaled_sym)), [])
+        scaled_bad = scaled_good.replace("0.019", "0.095")
+        self.assertTrue(list(proof_contract.quadrature_and_pct_findings(scaled_bad)))
+
     def test_package_order_and_bilingual_writing_findings(self):
         bad_preamble = (
             "\\documentclass{article}\n\\usepackage{hyperref}\n\\usepackage{amsmath}\n"
@@ -214,9 +223,19 @@ class TestV5Upgrades(unittest.TestCase):
             "English abstract at most 10 words; Chinese abstract at most 120 characters.",
             bilingual_mismatch,
         )
-        self.assertTrue(any("exceeding the 10-word limit" in n for n in notes))
+        self.assertTrue(any("limit 10" in n and "do NOT write custom word-counting scripts" in n for n in notes))
         self.assertTrue(any("Bilingual EN/ZH abstract numeric parity mismatch" in n for n in notes))
         self.assertGreater(metrics["english_abstract_words"], 10)
+
+        # v6.2: EN/ZH sample-size n= parity check & leftover placeholder guard
+        n_mismatch = (
+            "\\cnabstract{每组n=5，均值62.55\\%。}\n"
+            "\\begin{document}\n\\begin{abstract}With n=4 per group, mean is 62.55\\%.\\end{abstract}\n\\end{document}\n"
+        )
+        n_notes, _ = proof_contract.writing_and_bilingual_findings("", n_mismatch)
+        self.assertTrue(any("sample-size mismatch" in n for n in n_notes))
+        self.assertTrue(list(proof_contract.placeholder_findings("\\section{Intro}\nTODO: fill numbers.\n")))
+        self.assertEqual(list(proof_contract.placeholder_findings("\\section{Intro}\nComplete text.\n")), [])
 
         bilingual_ok = bilingual_mismatch.replace("14.2", "14.9")
         notes_ok, _ = proof_contract.writing_and_bilingual_findings(
@@ -307,6 +326,198 @@ class TestV5Upgrades(unittest.TestCase):
         self.assertTrue(list(proof_contract.unreferenced_label_findings(unref_tex)))
         ref_tex = unref_tex.replace("\\end{document}", "See \\eqref{eq:orphan}.\n\\end{document}")
         self.assertEqual(list(proof_contract.unreferenced_label_findings(ref_tex)), [])
+
+    def test_v61_deliver_static_issues_and_sync_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            inp, work, out = base / "input", base / "work", base / "output"
+            (inp / "paper").mkdir(parents=True)
+            (inp / "case.json").write_text(
+                json.dumps({"case_id": "V61-01", "output_contract": ["case_id", "pdf", "build_report", "changes_diff"]}),
+                encoding="utf-8",
+            )
+            (inp / "paper/myj.cls").write_text(
+                "\\ProvidesClass{myj}\n\\LoadClass{article}\n"
+                "\\newcommand{\\keywords}[1]{}\n\\newcommand{\\cnabstract}[1]{}\n"
+                "\\AtBeginDocument{\\ClassError{myj}{Missing \\string\\keywords}{}\\ClassError{myj}{Missing \\string\\cnabstract}{}}\n",
+                encoding="utf-8",
+            )
+            (inp / "paper/main.tex").write_text(
+                "\\documentclass{myj}\n\\keywords{}\n\\cnabstract{}\n\\begin{document}\n"
+                "\\begin{tabular}{lcc}\nA & B & C & D \\\\\n\\end{tabular}\n\\end{document}\n",
+                encoding="utf-8",
+            )
+            r = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "deliver.py"), "init",
+                 "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--out", str(out)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            init_data = json.loads(r.stdout)
+            joined = "\n".join(init_data.get("starter_static_issues", []))
+            self.assertIn("\\keywords{}", joined)
+            self.assertIn("\\cnabstract{}", joined)
+            self.assertIn("Extra alignment tab", joined)
+
+            # Simulate a 0-error compiled PDF and run deliver.py sync
+            (work / "paper/main.tex").write_text("\\documentclass{article}\n\\begin{document}\nFixed.\n\\end{document}\n", encoding="utf-8")
+            bdir = work / "build"
+            bdir.mkdir()
+            (bdir / "manuscript.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+            (bdir / "build.json").write_text(json.dumps({"status": "compiled", "errors": [], "tex_passes": 1}), encoding="utf-8")
+            rs = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "deliver.py"), "sync",
+                 "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--out", str(out)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(rs.returncode, 0, rs.stderr)
+            sdata = json.loads(rs.stdout)
+            self.assertEqual(sdata["status"], "synced")
+            self.assertTrue((out / "paper/main.tex").is_file())
+            self.assertTrue((out / "build/manuscript.pdf").is_file())
+            self.assertTrue((out / "changes.diff").is_file())
+            res_after = json.loads((out / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res_after["status"], "partial")
+            self.assertEqual(res_after["pdf"], "build/manuscript.pdf")
+
+    def test_v62_xlsx_docx_conflict_and_texbuild_sync_out(self):
+        import zipfile as zf_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            inp, work, out = base / "input", base / "work", base / "output"
+            (inp / "materials").mkdir(parents=True)
+            (inp / "paper").mkdir(parents=True)
+            (inp / "case.json").write_text(json.dumps({"case_id": "V62-01", "output_contract": ["case_id", "pdf"]}), encoding="utf-8")
+            # Minimal valid DOCX mentioning n=4 trials
+            with zf_mod.ZipFile(inp / "materials/draft.docx", "w") as zf:
+                zf.writestr("word/document.xml",
+                            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                            '<w:body><w:p><w:r><w:t>Protocol mentions 4 trials per group (n = 4).</w:t></w:r></w:p></w:body></w:document>')
+            # Minimal valid XLSX with 3 rows per group
+            with zf_mod.ZipFile(inp / "materials/data.xlsx", "w") as zf:
+                zf.writestr("xl/sharedStrings.xml",
+                            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                            '<si><t>grp</t></si><si><t>val</t></si><si><t>A</t></si><si><t>B</t></si></sst>')
+                zf.writestr("xl/worksheets/sheet1.xml",
+                            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                            '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+                            '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>10.0</v></c></row>'
+                            '<row r="3"><c r="A3" t="s"><v>2</v></c><c r="B3"><v>12.0</v></c></row>'
+                            '<row r="4"><c r="A4" t="s"><v>2</v></c><c r="B4"><v>14.0</v></c></row>'
+                            '<row r="5"><c r="A5" t="s"><v>3</v></c><c r="B5"><v>20.0</v></c></row>'
+                            '<row r="6"><c r="A6" t="s"><v>3</v></c><c r="B6"><v>22.0</v></c></row>'
+                            '<row r="7"><c r="A7" t="s"><v>3</v></c><c r="B7"><v>24.0</v></c></row>'
+                            '</sheetData></worksheet>')
+            r = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "source_audit.py"), "scan", "--input", str(inp), "--work", str(work)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            sc = json.loads(r.stdout)
+            xkey = next(k for k in sc["csv_stats"] if "data.xlsx" in k)
+            self.assertEqual(sc["csv_stats"][xkey]["groups"]["A"]["stats"]["val"]["mean_2dp"], "12.00")
+            self.assertEqual(sc["csv_stats"][xkey]["groups"]["A"]["stats"]["val"]["sample_sd_2dp"], "2.00")
+            self.assertTrue(any(c["kind"] == "replicate_count_conflict" for c in sc["conflicts_and_cues"]))
+
+            # Test texbuild.py --sync-out live safety snapshot
+            (inp / "paper/main.tex").write_text("\\documentclass{article}\n\\begin{document}\nHello v6.2.\n\\end{document}\n", encoding="utf-8")
+            shutil.copytree(inp / "paper", work / "paper")
+            tb = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "texbuild.py"),
+                 "--project", str(work / "paper"), "--out", str(work / "build"),
+                 "--sync-out", str(out), "--input", str(inp)],
+                capture_output=True, text=True, env=_tex_env(), timeout=60,
+            )
+            self.assertEqual(tb.returncode, 0, tb.stdout + tb.stderr)
+            self.assertTrue((out / "paper/main.tex").is_file())
+            self.assertTrue((out / "build/manuscript.pdf").is_file())
+            self.assertTrue((out / "build/reproducibility.md").is_file())
+            self.assertTrue((out / "changes.diff").is_file())
+
+    def test_v63_no_mock_overfitting_and_harbor_autosync_clock_advisories(self):
+        # 1. Zero mock-case overfitting in submission/ (no cnabstract, no n=5 trap wording)
+        pat = re.compile(r"cnabstract|\bn\s*=\s*5\b", re.I)
+        hits = []
+        for p in sorted(SUBMISSION.rglob("*")):
+            if p.is_file() and "__pycache__" not in p.parts:
+                try:
+                    txt = p.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    continue
+                if pat.search(txt):
+                    hits.append(p.relative_to(SUBMISSION).as_posix())
+        self.assertEqual(hits, [], f"Mock-case specific strings found in submission/: {hits}")
+
+        # 2. Single-line GITHUB_URL.txt pointing directly to tree/main/submission
+        gurl_lines = [ln.strip() for ln in (SUBMISSION / "GITHUB_URL.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(gurl_lines, ["https://github.com/yourhoneypomelo-cell/latex-evidence-build/tree/main/submission"])
+
+        # 3. Harbor layout: init mirrors starter + clock; texbuild auto-syncs on 0-error WITHOUT --sync-out and prints abstract_lengths; failed build preserves snapshot
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp, work, out = root / "input", root / "app/work", root / "app/output"
+            (inp / "paper").mkdir(parents=True)
+            (inp / "case.json").write_text(
+                json.dumps({"case_id": "V63-AUTO", "output_contract": ["case_id", "pdf", "build_report", "changes_diff", "previews"]}),
+                encoding="utf-8",
+            )
+            (inp / "paper/main.tex").write_text(
+                "\\documentclass{article}\n\\usepackage{xeCJK}\n\\setCJKmainfont{FandolSong-Regular.otf}\n"
+                "\\newcommand{\\zhabstract}[1]{\\par #1\\par}\n\\begin{document}\n"
+                "\\begin{abstract}Short English abstract with 12.50 values.\\end{abstract}\n"
+                "\\zhabstract{简短中文摘要含12.50数值。}\n"
+                "\\begin{equation}\\label{eq:opt}x=1\\end{equation}\n\\end{document}\n",
+                encoding="utf-8",
+            )
+            ri = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "deliver.py"), "init",
+                 "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--out", str(out)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(ri.returncode, 0, ri.stderr)
+            init_j = json.loads(ri.stdout)
+            self.assertTrue(init_j["starter_mirrored_to_output"])
+            self.assertTrue((out / "paper/main.tex").is_file())
+            self.assertIsNotNone(init_j["clock"])
+
+            # Compile WITHOUT passing --sync-out: Harbor layout must trigger auto-sync + print abstract_lengths
+            env = _tex_env()
+            tb = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "texbuild.py"),
+                 "--project", str(work / "paper"), "--out", str(work / "build")],
+                capture_output=True, text=True, env=env, timeout=90,
+            )
+            self.assertEqual(tb.returncode, 0, tb.stdout + tb.stderr)
+            self.assertIn("abstract_lengths:", tb.stdout)
+            self.assertIn("Synced 0-error build", tb.stdout)
+            self.assertTrue((out / "build/manuscript.pdf").is_file())
+            self.assertTrue((out / "build/reproducibility.md").is_file())
+            self.assertTrue((out / "changes.diff").is_file())
+            good_pdf_bytes = (out / "build/manuscript.pdf").read_bytes()
+
+            # proof_contract splits unreferenced optional label into advisories (checks_to_resolve == [])
+            pc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "proof_contract.py"),
+                 "--project", str(work / "paper"), "--target", "main.tex",
+                 "--log", str(work / "build/engine.log"), "--pdf", str(work / "build/manuscript.pdf")],
+                capture_output=True, text=True, env=env, timeout=30,
+            )
+            self.assertEqual(pc.returncode, 0, pc.stderr)
+            pcj = json.loads(pc.stdout)
+            self.assertEqual(pcj["checks_to_resolve"], [], pcj)
+            self.assertTrue(any("eq:opt" in a for a in pcj.get("advisories", [])), pcj)
+            self.assertIn("No blocking items: finalize now", pcj.get("next_action", ""))
+            self.assertIn("clock", pcj)
+
+            # A subsequent FAILED build must NEVER clobber the synced 0-error PDF in /app/output
+            (work / "paper/main.tex").write_text("\\documentclass{article}\n\\begin{document}\n\\undefinedcmd\n\\end{document}\n", encoding="utf-8")
+            tb_fail = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS / "texbuild.py"),
+                 "--project", str(work / "paper"), "--out", str(work / "build2")],
+                capture_output=True, text=True, env=env, timeout=60,
+            )
+            self.assertEqual(tb_fail.returncode, 2)
+            self.assertEqual((out / "build/manuscript.pdf").read_bytes(), good_pdf_bytes)
 
         # biblatex + bibliographystyle hygiene check
         bad_bib = "\\usepackage{biblatex}\\bibliographystyle{plain}\\begin{document}\\end{document}"

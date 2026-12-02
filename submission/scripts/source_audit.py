@@ -99,18 +99,76 @@ def extract_pdf_text_or_ocr(path: Path, work_dir: Path, timeout: int = 30) -> di
     return {"mode": "tesseract_250dpi", "pages": len(pages), "ocr_file": out_txt.as_posix(), "preview": joined[:2500]}
 
 
-def summarize_csv_tsv(path: Path) -> dict:
-    """Compute exact group counts, means, and sample standard deviations (n-1) from CSV/TSV files."""
-    delim = "\t" if path.suffix.lower() == ".tsv" else ","
+def extract_xlsx_tables(path: Path) -> dict:
+    """Pure-Python OOXML .xlsx reader (sharedStrings + inlineStr + numeric cells) with zero external dependencies."""
+    sheets = {}
     try:
-        raw_lines = path.read_text(encoding="utf-8-sig").splitlines()
-    except OSError as exc:
-        return {"error": str(exc)}
-    if len(raw_lines) < 2:
-        return {"rows": max(0, len(raw_lines) - 1)}
-    reader = csv.DictReader(raw_lines, delimiter=delim)
-    fields = reader.fieldnames or []
-    rows = list(reader)
+        with zipfile.ZipFile(path) as zf:
+            names = set(zf.namelist())
+            shared = []
+            if "xl/sharedStrings.xml" in names:
+                sroot = ElementTree.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in sroot.iter():
+                    if si.tag.endswith("}si") or si.tag == "si":
+                        txt = "".join(el.text or "" for el in si.iter() if el.tag.endswith("}t") or el.tag == "t")
+                        shared.append(txt)
+            sheet_paths = sorted(n for n in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n))
+            if not sheet_paths:
+                return {"error": "No xl/worksheets/sheet*.xml found"}
+            for sp in sheet_paths[:6]:
+                root = ElementTree.fromstring(zf.read(sp))
+                rows = []
+                for row_el in root.iter():
+                    if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                        continue
+                    row_vals = {}
+                    max_col = -1
+                    for c_el in row_el:
+                        if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                            continue
+                        ref = c_el.attrib.get("r", "")
+                        m_col = re.match(r"([A-Za-z]+)", ref)
+                        col_idx = 0
+                        if m_col:
+                            for ch in m_col[1].upper():
+                                col_idx = col_idx * 26 + (ord(ch) - ord("A") + 1)
+                            col_idx -= 1
+                        else:
+                            col_idx = max_col + 1
+                        ctype = c_el.attrib.get("t", "")
+                        val = ""
+                        if ctype == "inlineStr":
+                            val = "".join(el.text or "" for el in c_el.iter() if el.tag.endswith("}t") or el.tag == "t")
+                        else:
+                            v_el = next((el for el in c_el if el.tag.endswith("}v") or el.tag == "v"), None)
+                            if v_el is not None and v_el.text is not None:
+                                if ctype == "s":
+                                    try:
+                                        val = shared[int(v_el.text)]
+                                    except (ValueError, IndexError):
+                                        val = v_el.text
+                                else:
+                                    val = v_el.text
+                        row_vals[col_idx] = val.strip()
+                        if col_idx > max_col:
+                            max_col = col_idx
+                    if max_col >= 0:
+                        arr = [row_vals.get(i, "") for i in range(max_col + 1)]
+                        if any(arr):
+                            rows.append(arr)
+                if len(rows) >= 2:
+                    headers = [h or f"col_{i+1}" for i, h in enumerate(rows[0])]
+                    dict_rows = [{headers[i]: (r[i] if i < len(r) else "") for i in range(len(headers))} for r in rows[1:]]
+                    sheets[sp] = summarize_rows(headers, dict_rows)
+                else:
+                    sheets[sp] = {"rows": rows}
+    except (OSError, zipfile.BadZipFile, ElementTree.ParseError) as exc:
+        return {"error": f"XLSX parse error: {exc}"}
+    return {"sheets": sheets}
+
+
+def summarize_rows(fields: list, rows: list) -> dict:
+    """Compute exact group counts, means, and sample standard deviations (n-1) from tabular row dicts."""
     if not rows:
         return {"columns": fields, "rows": 0}
 
@@ -118,17 +176,15 @@ def summarize_csv_tsv(path: Path) -> dict:
     num_cols = []
     cat_cols = []
     for col in fields:
-        vals = [r.get(col, "").strip() for r in rows if (r.get(col) or "").strip() not in ("", "NA", "N/A", "--", "null", "None")]
+        vals = [str(r.get(col, "")).strip() for r in rows if str(r.get(col) or "").strip() not in ("", "NA", "N/A", "--", "null", "None")]
         if not vals:
             continue
-        parsed = []
         for v in vals:
             try:
-                parsed.append(Decimal(v))
+                Decimal(v)
             except Exception:
                 break
         else:
-            # Avoid treating sequential replicate IDs 1..N as measurement targets if named replicate/id/index/run
             if re.fullmatch(r"(?:replicate|rep|run|id|index|trial|sample_id)", col.strip(), re.I):
                 continue
             num_cols.append(col)
@@ -141,7 +197,7 @@ def summarize_csv_tsv(path: Path) -> dict:
     groups = {}
     if group_col:
         for idx, r in enumerate(rows, 2):
-            key = (r.get(group_col) or "").strip()
+            key = str(r.get(group_col) or "").strip()
             groups.setdefault(key, []).append((idx, r))
     else:
         groups["ALL"] = [(idx, r) for idx, r in enumerate(rows, 2)]
@@ -153,7 +209,7 @@ def summarize_csv_tsv(path: Path) -> dict:
             vals = []
             missing = 0
             for _, r in items:
-                s = (r.get(col) or "").strip()
+                s = str(r.get(col) or "").strip()
                 if s in ("", "NA", "N/A", "--", "null", "None"):
                     missing += 1
                     continue
@@ -175,6 +231,21 @@ def summarize_csv_tsv(path: Path) -> dict:
                 }
         summary["groups"][gname] = ginfo
     return summary
+
+
+def summarize_csv_tsv(path: Path) -> dict:
+    """Compute exact group counts, means, and sample standard deviations (n-1) from CSV/TSV files."""
+    delim = "\t" if path.suffix.lower() == ".tsv" else ","
+    try:
+        raw_lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError as exc:
+        return {"error": str(exc)}
+    if len(raw_lines) < 2:
+        return {"rows": max(0, len(raw_lines) - 1)}
+    reader = csv.DictReader(raw_lines, delimiter=delim)
+    fields = reader.fieldnames or []
+    rows = list(reader)
+    return summarize_rows(fields, rows)
 
 
 def audit_bib_file(path: Path) -> dict:
@@ -211,11 +282,13 @@ def detect_cross_file_conflicts(notes_texts: dict, csv_summaries: dict) -> list:
             if gname != "ALL":
                 csv_ns.setdefault(rel, set()).add(ginfo["n"])
     for rel, txt in notes_texts.items():
-        # Check explicit replicate count claims like "five independent replicates (n = 5)" or "n = 5"
+        # Check explicit replicate/trial count claims in notes against actual tabular row counts
         claimed_ns = set()
         for m in re.finditer(r"\bn\s*=\s*(\d+)\b", txt, re.I):
             claimed_ns.add(int(m[1]))
-        for m in re.finditer(r"\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:independent\s+)?replicates?\b", txt, re.I):
+        for m in re.finditer(r"\b(\d+)\s+(?:independent\s+)?(?:replicates?|trials?|measurements?)\b", txt, re.I):
+            claimed_ns.add(int(m[1]))
+        for m in re.finditer(r"\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:independent\s+)?(?:replicates?|trials?)\b", txt, re.I):
             claimed_ns.add(NUMBER_WORD[m[1].lower()])
         for crel, actual_set in csv_ns.items():
             for cn in sorted(claimed_ns):
@@ -242,6 +315,7 @@ def cmd_scan(args):
 
     instructions = {}
     csv_summaries = {}
+    xlsx_extracts = {}
     bib_audits = {}
     pdf_extracts = {}
     docx_extracts = {}
@@ -265,6 +339,13 @@ def cmd_scan(args):
         if suf in {".csv", ".tsv"}:
             materials.append(rel)
             csv_summaries[rel] = summarize_csv_tsv(p)
+        elif suf == ".xlsx":
+            materials.append(rel)
+            xres = extract_xlsx_tables(p)
+            xlsx_extracts[rel] = xres
+            for sname, ssum in (xres.get("sheets") or {}).items():
+                if isinstance(ssum, dict) and ssum.get("groups"):
+                    csv_summaries[f"{rel}#{sname}"] = ssum
         elif suf == ".bib":
             bib_audits[rel] = audit_bib_file(p)
         elif suf == ".pdf":
@@ -272,7 +353,10 @@ def cmd_scan(args):
             pdf_extracts[rel] = extract_pdf_text_or_ocr(p, work_root, timeout=args.timeout)
         elif suf == ".docx":
             materials.append(rel)
-            docx_extracts[rel] = extract_docx_text(p)
+            dx = extract_docx_text(p)
+            docx_extracts[rel] = dx
+            if dx.get("paragraphs"):
+                notes_texts[rel] = "\n".join(dx["paragraphs"])
         elif suf in {".md", ".txt"}:
             materials.append(rel)
             notes_texts[rel] = p.read_text(encoding="utf-8-sig", errors="replace")
@@ -284,6 +368,7 @@ def cmd_scan(args):
         "constraints": (instructions.get("case") or {}).get("constraints"),
         "materials": materials,
         "csv_stats": csv_summaries,
+        "xlsx_extracts": xlsx_extracts,
         "bib_audits": bib_audits,
         "pdf_extracts": pdf_extracts,
         "docx_extracts": docx_extracts,
@@ -322,11 +407,21 @@ def cmd_verify(args):
             else:
                 template_items.append({"item": rel, "value": "untouched (SHA-256 match)", "locator": f"{project_root.name}/{rel}"})
 
-    # 2. Extract template-required-items summary from main.tex
+    # 2. Extract template-required-items dynamically from local .cls/.sty files plus standard document metadata
+    tracked_macros = {"documentclass", "keywords", "affil", "bibliographystyle"}
+    for cls_f in sorted(list(project_root.rglob("*.cls")) + list(project_root.rglob("*.sty"))):
+        ctxt = read(cls_f)
+        for m in re.finditer(r"\\ClassError\s*\{[^{}]*\}\s*\{([^{}]*)\}", ctxt):
+            for mac in re.findall(r"\\string\\([A-Za-z]+)", m[1]):
+                if mac not in {"space", "string", "protect", "relax"}:
+                    tracked_macros.add(mac)
+        for m in re.finditer(r"\\ifx\\@([A-Za-z]+)\\@empty", ctxt):
+            tracked_macros.add(m[1])
+    macro_alt = "|".join(sorted(re.escape(x) for x in tracked_macros))
     for tex in sorted(project_root.rglob("*.tex")):
         vis = visible(read(tex))
         rel = tex.relative_to(project_root).as_posix()
-        for m in re.finditer(r"\\(documentclass|keywords|cnabstract|affil|bibliographystyle)(?:\[[^\]]*\])?\{([^{}]{0,80})\}", vis):
+        for m in re.finditer(rf"\\({macro_alt})(?:\[[^\]]*\])?\{{([^{{}}]{{0,80}})\}}", vis):
             ln = vis.count("\n", 0, m.start()) + 1
             template_items.append({"item": "\\" + m[1], "value": m[2].strip()[:60], "locator": f"{rel}:{ln}"})
 
@@ -348,7 +443,7 @@ def cmd_verify(args):
                 if not isinstance(entry, dict):
                     continue
                 src_str = str(entry.get("source") or "")
-                m_file = re.search(r"([A-Za-z0-9_./-]+\.(?:csv|tsv|md|txt|pdf|bib|tex|docx|json|yaml))(?::(\d+)(?:-(\d+))?)?", src_str)
+                m_file = re.search(r"([A-Za-z0-9_./-]+\.(?:csv|tsv|md|txt|pdf|bib|tex|docx|xlsx|json|yaml))(?::(\d+)(?:-(\d+))?)?", src_str)
                 if not m_file:
                     continue
                 checked_sources += 1
@@ -356,7 +451,7 @@ def cmd_verify(args):
                 matched = in_index.get(fname) or (by_name.get(Path(fname).name) or [None])[0]
                 if not matched:
                     issues.append(f"sources[{idx}] cites non-existent input file '{fname}'.")
-                elif ln1 and matched.suffix.lower() not in {".pdf", ".docx"}:
+                elif ln1 and matched.suffix.lower() not in {".pdf", ".docx", ".xlsx"}:
                     total_lines = len(matched.read_text(encoding="utf-8-sig", errors="replace").splitlines())
                     hi = int(ln2 or ln1)
                     if int(ln1) < 1 or hi > total_lines:

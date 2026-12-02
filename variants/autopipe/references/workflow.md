@@ -23,16 +23,18 @@ When `/input` includes source `.pdf` papers, inspect actual text via `pdftotext 
 
 If the starter project has multiple faults or the task asks for a list of fixed errors, run `texbuild.py` once first: on failure it automatically runs a non-halting **`root_cause_census`** grouping cascades into `file:line -> root cause -> fix`, enabling a single-pass repair.
 
-Run **one combined build + lint + writing/PDF verification command**:
+Run **one combined build + safety-snapshot + lint + writing/PDF verification command** (`--sync-out /app/output` snapshots any 0-error build immediately, and `;` ensures `needs_review` exit 1 never blocks `proof_contract.py` from reporting all writing/proof checks in the same turn):
 
 ```sh
 rm -rf /app/work/build && \
-python -B /skills/weekly-skill/scripts/texbuild.py --project /app/work/<project> --out /app/work/build && \
-python -B /skills/weekly-skill/scripts/proof_contract.py --project /app/work/<project> --target sections/results.tex --request /input/task.md --case /input/case.json --log /app/work/build/engine.log --pdf /app/work/build/manuscript.pdf && \
-pdftotext -layout /app/work/build/manuscript.pdf - | head -n 80
+python -B /skills/weekly-skill/scripts/texbuild.py --project /app/work/<project> --out /app/work/build --sync-out /app/output --input /input; \
+if [ -f /app/work/build/manuscript.pdf ]; then \
+  python -B /skills/weekly-skill/scripts/proof_contract.py --project /app/work/<project> --target sections/results.tex --request /input/task.md --case /input/case.json --log /app/work/build/engine.log --pdf /app/work/build/manuscript.pdf && \
+  pdftotext -layout /app/work/build/manuscript.pdf - | head -n 80; \
+fi
 ```
 
-Pass `--main FILE.tex`, `--cwd SUBDIR`, or `--engine xelatex` when required. Act immediately on `build.json` (`resume`, `errors`, `repair_hints`, `root_cause_census`, `overfull_boxes`, `review`) and `proof_contract.py` (`checks_to_resolve`, `writing_metrics`, `pdf_summary`), capping compile-repair retries at 2–3 focused passes (see [repairs.md](repairs.md)).
+Pass `--main FILE.tex`, `--cwd SUBDIR`, or `--engine xelatex` when required. Act immediately on `build.json` (`resume`, `errors`, `repair_hints`, `root_cause_census`, `overfull_boxes`, `review`) and `proof_contract.py` (`checks_to_resolve`, `writing_metrics`, `pdf_summary`), ignoring minor `< 6pt` overfulls and capping post-compile polish at **at most 2** focused passes (see [repairs.md](repairs.md)).
 
 ## 3. Deliver complete verifiable outputs to `/app/output`
 

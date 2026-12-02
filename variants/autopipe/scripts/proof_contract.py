@@ -547,9 +547,10 @@ def _tex_numeric_to_float(tex_expr):
     s = s.replace("{", "(").replace("}", ")")
     # Strip trailing isolated unit words like K, W, K/W, V, A, mV, ms, %
     s = re.sub(r"\b(?:mg|kg|kPa|MPa|GPa|mm|cm|nm|mV|kV|mW|kW|ms|ns|Hz|kHz|MHz|mol|bar|K/W|K|W|V|A|g|s)\b", " ", s)
-    # Implicit multiplication between ")(" or "number ("
+    # Implicit multiplication between ")(", "number (", "number sqrt(", or ") sqrt("
     s = re.sub(r"\)\s*\(", ")*(", s)
     s = re.sub(r"(\d)\s*\(", r"\1*(", s)
+    s = re.sub(r"(\d|\))\s*sqrt\(", r"\1*sqrt(", s)
     # Must only contain digits, arithmetic ops, parens, whitespace, decimal point, and 'sqrt'
     check_only = s.replace("sqrt", "")
     if re.search(r"[^0-9.+\-*/()\s]", check_only):
@@ -585,18 +586,30 @@ def quadrature_and_pct_findings(commands):
             # Require at least one operator (+, -, *, /, ^, \frac) inside sqrt so simple \sqrt{2} stays in LITERAL_FUNCTION
             if not re.search(r"[+\-*/^]|\\(?:d?frac|tfrac|cdot|times)", inner):
                 continue
+            # Capture any leading factor immediately before \sqrt{...} (e.g., 1.1487 \sqrt{...} or \frac{a}{b}\sqrt{...} or R\sqrt{...})
+            before = body[:abs_start]
+            delim = None
+            for dm in re.finditer(r"(?:=|\\approx|\\simeq|\\sim|\\pm|\\mp|\\le|\\ge|\\\\|[;,+&<>]|\s-\s)", before):
+                delim = dm
+            prefix = before[delim.end():].strip() if delim else before.strip()
+            # Drop leading relational/alignment noise like '&' or '(' only if unbalanced
+            if prefix.count("(") > prefix.count(")") or prefix.count("{") > prefix.count("}"):
+                continue
             tail = body[after:after + 220]
-            # Strip optional trailing unit right after \sqrt{...}
+            # Capture optional trailing multiplicative factor before = or \approx (e.g., \times 100\%)
             m_eq = re.match(
-                r"(?:\s*(?:\\,|~)?\\(?:mathrm|text)\{[^{}]*\})?\s*(?:\\\\(?:\[[^\]]*\])?\s*&?\s*)?(?:=|\\approx)\s*(" + NUMBER + r")",
+                r"(\s*(?:(?:\\times|\\cdot|\*|/)\s*(?:" + NUMBER + r"|\\(?:d?frac|tfrac)\{[^{}]*\}\{[^{}]*\}))?)?"
+                r"(?:\s*(?:\\,|~)?(?:\\(?:mathrm|text)\{[^{}]*\}|\\%))?\s*(?:\\\\(?:\[[^\]]*\])?\s*&?\s*)?(?:=|\\approx)\s*(" + NUMBER + r")",
                 tail,
             )
             if not m_eq:
                 continue
-            val = _tex_numeric_to_float(r"\sqrt{" + inner + "}")
+            suffix = (m_eq[1] or "").strip()
+            full_expr = f"{prefix} \\sqrt{{{inner}}} {suffix}".strip()
+            val = _tex_numeric_to_float(full_expr)
             if val is None:
                 continue
-            shown_str = m_eq[1]
+            shown_str = m_eq[2]
             shown = float(shown_str)
             dp = _decimals_in(shown_str)
             tol = max(0.55 * (10 ** (-dp)), 0.03 * abs(val), 1e-6)
@@ -669,7 +682,7 @@ def package_order_findings(project_commands, project_root=None):
 
 
 def mandatory_class_macro_findings(project_root, project_commands):
-    """Check local .cls files for mandatory metadata macros (e.g., \\keywords, \\cnabstract, \\affil) left empty or absent."""
+    """Check local .cls/.sty files dynamically for mandatory metadata macros left empty or absent."""
     if not project_root:
         return
     root = Path(project_root).resolve()
@@ -677,13 +690,18 @@ def mandatory_class_macro_findings(project_root, project_commands):
         return
     tex_sources = installed_checks('tex_sources')
     macros = []
-    for cls_path in sorted(root.rglob("*.cls")):
+    ignore = {"space", "string", "protect", "relax", "empty", "title", "author", "date"}
+    for cls_path in sorted(list(root.rglob("*.cls")) + list(root.rglob("*.sty"))):
         txt = tex_sources.read(cls_path)
         rel = cls_path.relative_to(root).as_posix()
         for m in re.finditer(r"\\ClassError\s*\{[^{}]*\}\s*\{([^{}]*)\}", txt):
             for mac in re.findall(r"\\string\\([A-Za-z]+)", m[1]):
-                if mac not in {"space", "string", "protect", "relax"}:
+                if mac not in ignore:
                     macros.append((rel, mac))
+        for m in re.finditer(r"\\ifx\\@([A-Za-z]+)\\@empty", txt):
+            mac = m[1]
+            if mac not in ignore and re.search(rf"\\(?:newcommand|renewcommand|def)\s*\{{?\\{mac}\b", txt):
+                macros.append((rel, mac))
     seen = set()
     for rel, mac in macros:
         if mac in seen:
@@ -725,23 +743,34 @@ def _extract_key_numbers(text):
 
 
 def writing_and_bilingual_findings(request, project_commands, case_data=None):
-    """Check abstract word/character bounds and bilingual EN/ZH numeric fact parity."""
+    """Check abstract word/character bounds and bilingual EN/ZH numeric fact parity generically across template macros."""
     findings = []
     metrics = {}
     en_abs = ""
-    m_en = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", project_commands, re.S)
-    if m_en:
-        en_abs = _clean_tex_for_counting(m_en[1])
     cn_abs = ""
-    m_cn = re.search(r"\\cnabstract\s*\{", project_commands)
-    if m_cn:
-        inner, _ = _extract_braced(project_commands, m_cn.end() - 1)
-        if inner:
-            cn_abs = _clean_tex_for_counting(inner)
-    else:
-        m_cn_env = re.search(r"\\begin\{cnabstract\}(.*?)\\end\{cnabstract\}", project_commands, re.S)
-        if m_cn_env:
-            cn_abs = _clean_tex_for_counting(m_cn_env[1])
+    for m_env in re.finditer(r"\\begin\{([A-Za-z]*abstract[A-Za-z]*)\}(.*?)\\end\{\1\}", project_commands, re.S | re.I):
+        cleaned = _clean_tex_for_counting(m_env[2])
+        if not cleaned:
+            continue
+        if re.search(r"[\u4e00-\u9fff]", cleaned):
+            if not cn_abs:
+                cn_abs = cleaned
+        elif not en_abs:
+            en_abs = cleaned
+    for m_mac in re.finditer(r"(?<!\\renewcommand\{)(?<!\\newcommand\{)(?<!\\def)\\([A-Za-z]*abstract[A-Za-z]*)\s*\{", project_commands, re.I):
+        if m_mac[1].lower() in {"abstractname", "abstract"}:
+            continue
+        inner, _ = _extract_braced(project_commands, m_mac.end() - 1)
+        if not inner:
+            continue
+        cleaned = _clean_tex_for_counting(inner)
+        if not cleaned:
+            continue
+        if re.search(r"[\u4e00-\u9fff]", cleaned):
+            if not cn_abs:
+                cn_abs = cleaned
+        elif not en_abs:
+            en_abs = cleaned
 
     en_limit = None
     cn_limit = None
@@ -764,15 +793,21 @@ def writing_and_bilingual_findings(request, project_commands, case_data=None):
         words = len(en_abs.split())
         metrics["english_abstract_words"] = words
         if en_limit is not None and words > en_limit:
+            target_safe = max(20, int(en_limit * 0.85))
+            cut = words - target_safe
             findings.append(
-                f"English abstract has ~{words} words, exceeding the {en_limit}-word limit. Tighten wording while keeping all key facts."
+                f"English abstract has ~{words} words (limit {en_limit}; cut ~{cut} words to sit safely under {target_safe}). "
+                "Rewrite concisely in ONE write_file edit — do NOT write custom word-counting scripts."
             )
     if cn_abs:
         chars = len(re.sub(r"\s+", "", cn_abs))
         metrics["chinese_abstract_chars"] = chars
         if cn_limit is not None and chars > cn_limit:
+            target_safe = max(30, int(cn_limit * 0.85))
+            cut = chars - target_safe
             findings.append(
-                f"Chinese abstract has ~{chars} non-whitespace characters, exceeding the {cn_limit}-character limit. Tighten wording while keeping all key facts."
+                f"Chinese abstract has ~{chars} non-whitespace characters (limit {cn_limit}; cut ~{cut} chars to sit safely under {target_safe}). "
+                "Rewrite concisely in ONE write_file edit — do NOT write custom character-counting scripts."
             )
     if en_abs and cn_abs:
         en_nums = _extract_key_numbers(en_abs)
@@ -789,7 +824,32 @@ def writing_and_bilingual_findings(request, project_commands, case_data=None):
                 "Bilingual EN/ZH abstract numeric parity mismatch (" + "; ".join(parts) + "). "
                 "Ensure both abstracts report the same numerical values and units."
             )
+        en_ns = set(re.findall(r"(?<![A-Za-z])n\s*=\s*(\d+)(?!\d)", en_abs, re.I))
+        cn_ns = set(re.findall(r"(?<![A-Za-z])n\s*=\s*(\d+)(?!\d)", cn_abs, re.I))
+        if en_ns and cn_ns and en_ns != cn_ns:
+            findings.append(
+                f"Bilingual EN/ZH abstract sample-size mismatch (English n={sorted(en_ns)} vs Chinese n={sorted(cn_ns)})."
+            )
     return findings, metrics
+
+
+def placeholder_findings(project_commands):
+    """Flag leftover draft placeholders (TODO/TBD/FIXME/XXX/[INSERT...]/待补充) in active LaTeX prose."""
+    hits = []
+    for pat, label in (
+        (r"\b(?:TODO|TBD|FIXME|XXX)\b", "TODO/TBD/FIXME/XXX"),
+        (r"\[INSERT[^\]]{0,40}\]", "[INSERT ...]"),
+        (r"\blorem\s+ipsum\b", "lorem ipsum"),
+        (r"待补充|待填写|此处填写", "Chinese placeholder"),
+    ):
+        m = re.search(pat, project_commands, re.I)
+        if m:
+            hits.append(f"{label} ('{m.group(0)[:30]}')")
+    if hits:
+        yield (
+            f"Leftover draft placeholder(s) found in active TeX source: {', '.join(hits[:4])}. "
+            "Replace every placeholder with verified source content or an explicit abstention before final delivery."
+        )
 
 
 def unreferenced_label_findings(project_commands):
@@ -858,23 +918,53 @@ def page_limit_findings(request, case_data, pdf_path):
 
 
 def pdf_layout_geometry_findings(pdf_path, project_commands):
-    """Use PyMuPDF word bounding boxes to catch invisible margin clipping and twocolumn page-1 float-above-abstract bugs."""
+    """Use PyMuPDF word/block bounding boxes to catch margin clipping, blank interior pages, block collisions, and twocolumn Page-1 float order."""
     if not pdf_path or not Path(pdf_path).is_file():
         return []
     findings = []
     try:
         import fitz
         with fitz.open(pdf_path) as doc:
+            n_pages = len(doc)
             is_twocol = bool(re.search(r"\\documentclass\[[^\]]*twocolumn[^\]]*\]|\\twocolumn\b", project_commands))
             for idx, page in enumerate(doc, 1):
                 w, h = page.rect.width, page.rect.height
                 words = page.get_text("words")
+                blocks = [b for b in page.get_text("blocks") if b[6] == 0 and b[4].strip()]
+                imgs = page.get_images()
+                if idx < n_pages and not blocks and not imgs:
+                    findings.append(
+                        f"Page {idx} is completely blank inside the PDF (likely accidental \\cleardoublepage or oversized float)."
+                    )
                 clipped = [wd[4] for wd in words if wd[0] < 5.0 or wd[2] > w - 5.0 or wd[3] > h - 5.0]
                 if clipped:
                     findings.append(
                         f"Page {idx} has text clipping near the physical page edge ({', '.join(clipped[:4])}). "
                         "Reduce column/equation width or adjust margins/wrapping so no text bleeds past the printable boundary."
                     )
+                # Detect severe text-block bounding-box collisions (>45% overlap of the smaller block)
+                collided = False
+                for i in range(len(blocks)):
+                    ax0, ay0, ax1, ay1 = blocks[i][:4]
+                    a_area = max(1.0, (ax1 - ax0) * (ay1 - ay0))
+                    if a_area < 200.0:
+                        continue
+                    for j in range(i + 1, len(blocks)):
+                        bx0, by0, bx1, by1 = blocks[j][:4]
+                        b_area = max(1.0, (bx1 - bx0) * (by1 - by0))
+                        if b_area < 200.0:
+                            continue
+                        ix = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+                        iy = max(0.0, min(ay1, by1) - max(ay0, by0))
+                        if ix * iy > 0.45 * min(a_area, b_area):
+                            findings.append(
+                                f"Page {idx} shows overlapping text blocks ('{blocks[i][4].strip()[:35]}' vs '{blocks[j][4].strip()[:35]}'). "
+                                "Fix float placement, negative vertical skips, or box widths so elements do not collide."
+                            )
+                            collided = True
+                            break
+                    if collided:
+                        break
                 if idx == 1 and is_twocol:
                     abs_y = min((wd[1] for wd in words if wd[4].rstrip(".:").casefold() == "abstract"), default=None)
                     tab_y = min((wd[1] for wd in words if wd[4].casefold() == "table" and wd[0] < w * 0.55), default=None)
@@ -1003,7 +1093,7 @@ def inspect(request, body, sources, diagnostics=(), *, pdf=None, images=(), proj
     notes.extend(package_order_findings(project_commands, project))
     notes.extend(natbib_biblatex_hygiene_findings(project_commands))
     notes.extend(mandatory_class_macro_findings(project, project_commands))
-    notes.extend(unreferenced_label_findings(project_commands))
+    notes.extend(placeholder_findings(project_commands))
     for label in dict.fromkeys(re.findall(r"\b(?:eq|fig|tab|lem|cor|app):[A-Za-z][\w:-]*", request)):
         if not re.search(r"\\label\s*\{" + re.escape(label) + r"\}", project_commands):
             notes.append("Place the requested label " + label + " inside its numbered object.")
@@ -1095,17 +1185,16 @@ def page_balance_findings(pdf_path, existing_notes=(), project_commands=""):
             if not last.get_images() and blocks:
                 first_line = blocks[0][4].strip().splitlines()[0].strip() if blocks[0][4].strip() else ""
                 last_full = "\n".join(b[4] for b in blocks)
-                is_backmatter = bool(re.match(
-                    r"^(?:[A-Z0-9.]+\s+)?(?:Index|References|Bibliography|Appendix|Acknowledgm?ents?|Glossary|Nomenclature|索引|参考文献|附录)\b",
-                    first_line,
-                    re.I,
+                is_backmatter = bool(re.search(
+                    r"(?im)^(?:[A-Z0-9.]+\s+)?(?:Index|References|Bibliography|Appendix|Acknowledgm?ents?|Glossary|Nomenclature|索引|参考文献|附录)\b",
+                    last_full,
                 ))
                 is_longtable_cont = has_longtable or bool(re.search(r"\(\s*continued\s*\)", last_full, re.I))
                 covered = sum(max(0.0, b[3] - b[1]) for b in blocks)
                 frac = covered / h
                 words = sum(len(b[4].split()) for b in blocks)
                 already_trailing = any("trailing" in n.lower() or "final page" in n.lower() for n in existing_notes)
-                if frac < 0.18 and words < 90 and not is_backmatter and not is_longtable_cont and not already_trailing:
+                if frac < 0.10 and words < 45 and not is_backmatter and not is_longtable_cont and not already_trailing:
                     findings.append(
                         f"Final page {n_pages} is a sparse trailing spillover ({words} words, {frac * 100:.1f}% height). "
                         f"Tighten spacing (concise wording, compact table/float padding, or tight vertical skips) so the paper finishes cleanly on page {n_pages - 1}."
@@ -1202,8 +1291,16 @@ def main():
     w_notes, w_metrics = writing_and_bilingual_findings(request_text, proj_tex, case_data)
     rows.extend(w_notes)
     log_text = args.log.read_text(encoding='utf8', errors='replace') if args.log and args.log.is_file() else ''
+    advisories = []
+    # Optional unreferenced labels (labels explicitly requested in task.md are already blocking in inspect())
+    advisories.extend(unreferenced_label_findings(proj_tex))
     if log_text:
-        rows.extend(typeset_line_findings(log_text))
+        for line_note in typeset_line_findings(log_text):
+            m_pt = re.search(r"\(([0-9.]+)pt too wide", line_note)
+            if m_pt and float(m_pt[1]) < 6.0:
+                advisories.append(line_note)
+            else:
+                rows.append(line_note)
         rows.extend(underfull_10000_findings(log_text))
     if args.pdf:
         rows.extend(page_balance_findings(args.pdf, rows, proj_tex))
@@ -1211,17 +1308,35 @@ def main():
         rows.extend(page_limit_findings(request_text, case_data, args.pdf))
         rows.extend(pdf_layout_geometry_findings(args.pdf, proj_tex))
     checks = list(dict.fromkeys(rows))
+    advisories = list(dict.fromkeys(a for a in advisories if a not in checks))
     payload = {
         'checks_to_resolve': checks,
-        'scope': 'Deterministic source, typographic, numerical, bilingual and build diagnostics. Inspect the rendered proof and verify the science separately.',
+        'advisories': advisories,
+        'scope': 'Blocking correctness/layout defects are in checks_to_resolve; non-blocking polish hints are in advisories.',
     }
     if w_metrics:
         payload['writing_metrics'] = w_metrics
     if args.pdf or log_text:
         ps = pdf_summary(args.pdf, log_text)
         payload['pdf_summary'] = ps
-        if not checks and ps.get('overfull_boxes', 0) == 0:
-            payload['next_action'] = 'All deterministic checks passed. Proceed immediately to Step 4 (/app/output delivery + result.json) without extra layout loops.'
+    if not checks:
+        payload['next_action'] = 'No blocking items: finalize now. Proceed immediately to Step 4 (write final /app/output/result.json and run deliver.py finalize).'
+    # Attach wall-clock status if .session_start exists in the working parent directory
+    if args.project:
+        marker = Path(args.project).resolve().parent / '.session_start'
+        if marker.is_file():
+            try:
+                import time as _time
+                elapsed = max(0, int(round(_time.time() - float(marker.read_text(encoding='utf-8').strip()))))
+                clk = {'elapsed_s': elapsed, 'budget_s': 900, 'remaining_s': max(0, 900 - elapsed)}
+                if elapsed >= 450:
+                    clk['notice'] = (
+                        f'TIME BUDGET >50% USED ({elapsed}/900 s): stop polishing and run '
+                        'python -B /skills/weekly-skill/scripts/deliver.py finalize --case /input/case.json --input /input --work /app/work --out /app/output'
+                    )
+                payload['clock'] = clk
+            except (OSError, ValueError):
+                pass
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 

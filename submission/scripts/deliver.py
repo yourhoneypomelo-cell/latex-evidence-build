@@ -73,20 +73,73 @@ def detect_project_dir(input_root, explicit=None):
     return None
 
 
+DEFAULT_BUDGET_S = 900
+
+
+def record_session_start(work_root):
+    """Persist Harbor session start epoch once in <work>/.session_start for wall-clock tracking."""
+    marker = Path(work_root) / ".session_start"
+    if not marker.is_file():
+        try:
+            marker.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+        except OSError:
+            pass
+    return marker
+
+
+def session_clock_status(work_root, budget_s=DEFAULT_BUDGET_S):
+    """Return elapsed/remaining seconds against the 900 s Harbor wall-clock budget."""
+    marker = Path(work_root) / ".session_start"
+    if not marker.is_file():
+        return None
+    try:
+        started = float(marker.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    elapsed = max(0, int(round(time.time() - started)))
+    rem = max(0, budget_s - elapsed)
+    over_half = elapsed >= budget_s // 2
+    critical = elapsed >= int(budget_s * 2 / 3)
+    notice = None
+    if critical:
+        notice = (
+            f"CRITICAL TIME BUDGET ({elapsed}/{budget_s} s): stop all polishing and finalize immediately: "
+            "python -B /skills/weekly-skill/scripts/deliver.py finalize --case /input/case.json --input /input --work /app/work --out /app/output"
+        )
+    elif over_half:
+        notice = (
+            f"TIME BUDGET >50% USED ({elapsed}/{budget_s} s): finish current edit and finalize now: "
+            "python -B /skills/weekly-skill/scripts/deliver.py finalize --case /input/case.json --input /input --work /app/work --out /app/output"
+        )
+    return {
+        "elapsed_s": elapsed,
+        "budget_s": budget_s,
+        "remaining_s": rem,
+        "over_half": over_half,
+        "critical": critical,
+        "notice": notice,
+    }
+
+
 def detect_class_mandatory_macros(project_dir):
-    """Inspect local .cls files for mandatory metadata macros checked via \\ClassError."""
+    """Inspect local .cls/.sty files dynamically for mandatory macros checked via \\ClassError or \\ifx\\@<name>\\@empty."""
     if not project_dir or not Path(project_dir).is_dir():
         return []
     found = []
-    for cls_file in sorted(Path(project_dir).rglob("*.cls")):
+    ignore = {"space", "string", "protect", "relax", "emph", "textbf", "empty", "title", "author", "date"}
+    for cls_file in sorted(list(Path(project_dir).rglob("*.cls")) + list(Path(project_dir).rglob("*.sty"))):
         txt = read(cls_file)
         rel = cls_file.relative_to(project_dir).as_posix()
         for m in re.finditer(r"\\ClassError\s*\{[^{}]*\}\s*\{([^{}]*)\}", txt):
             msg = m[1]
             for mac in re.findall(r"\\string\\([A-Za-z]+)|\\([A-Za-z]+)\b", msg):
                 name = mac[0] or mac[1]
-                if name and name not in {"space", "string", "protect", "relax", "emph", "textbf"}:
+                if name and name not in ignore:
                     found.append({"class_file": rel, "macro": "\\" + name, "error_text": msg.strip()})
+        for m in re.finditer(r"\\ifx\\@([A-Za-z]+)\\@empty", txt):
+            name = m[1]
+            if name and name not in ignore and re.search(rf"\\(?:newcommand|renewcommand|def)\s*\{{?\\{name}\b", txt):
+                found.append({"class_file": rel, "macro": "\\" + name, "error_text": f"Class guards \\@{name} against empty value"})
     # Deduplicate by (class_file, macro)
     seen, out = set(), []
     for item in found:
@@ -320,8 +373,16 @@ def write_reproducibility_manifest(build_dir, project_name):
     return "build/reproducibility.md"
 
 
+def _count_colspec_cols(spec):
+    """Count declared alignment columns in a tabular/tabularx/longtable column specification."""
+    cleaned = re.sub(r"@\{(?:[^{}]|\{[^{}]*\})*\}|!\{(?:[^{}]|\{[^{}]*\})*\}|>\{(?:[^{}]|\{[^{}]*\})*\}|<\{(?:[^{}]|\{[^{}]*\})*\}", "", spec)
+    cleaned = re.sub(r"\*\{(\d+)\}\{([^{}]+)\}", lambda m: m[2] * min(int(m[1]), 40), cleaned)
+    cleaned = re.sub(r"([pmb])\{[^{}]*\}", r"\1", cleaned)
+    return len(re.findall(r"[lcrpmbXSYD]", cleaned))
+
+
 def static_starter_issues(project_dir, main_rel):
-    """Surface high-leverage static starter faults on Turn 1 (unmatched refs/cites, scaling, package order, empty mandatory macros)."""
+    """Surface high-leverage static starter faults on Turn 1 (mandatory macros, column mismatches, unmatched refs/cites, scaling, package order)."""
     if not project_dir or not main_rel:
         return []
     issues = []
@@ -332,12 +393,30 @@ def static_starter_issues(project_dir, main_rel):
         scan = inventory(project_dir, main_path, main_path.parent)
     except Exception:
         return issues
+    # 1. Empty or missing mandatory .cls macros
+    all_vis = ""
+    for rel in scan.get("files", []):
+        p = project_dir / rel
+        if p.is_file() and p.suffix.lower() == ".tex":
+            all_vis += "\n" + visible(read(p))
+    for item in detect_class_mandatory_macros(project_dir):
+        mac = item["macro"]
+        m_mac = re.search(re.escape(mac) + r"\s*\{([^{}]*)\}", all_vis)
+        if not m_mac:
+            issues.append(f"{main_rel}:1: missing mandatory {item['class_file']} macro {mac}{{...}}")
+        elif not m_mac.group(1).strip():
+            main_vis = visible(read(main_path))
+            mm = re.search(re.escape(mac) + r"\s*\{\s*\}", main_vis)
+            ln = main_vis.count("\n", 0, mm.start()) + 1 if mm else 1
+            issues.append(f"{main_rel}:{ln}: empty mandatory {item['class_file']} macro {mac}{{}}")
+    # 2. Unmatched labels & citations from tex_sources inventory
     for adv in scan.get("advisory", []):
         kind = adv.get("kind", "")
         if kind in ("unmatched-label", "unmatched-citation"):
             cands = adv.get("candidates") or []
             hint = f" (closest: {', '.join(cands)})" if cands else ""
             issues.append(f"{adv.get('file')}:{adv.get('line')}: {kind} '{adv.get('key')}'{hint}")
+    # 3. Scaling wrappers, package order, and tabular column-count mismatches
     for rel in scan.get("files", []):
         p = project_dir / rel
         if not p.is_file() or p.suffix.lower() != ".tex":
@@ -346,6 +425,24 @@ def static_starter_issues(project_dir, main_rel):
         for m in re.finditer(r"\\(?:resizebox|scalebox|adjustbox)\b", vis):
             ln = vis.count("\n", 0, m.start()) + 1
             issues.append(f"{rel}:{ln}: table scaling wrapper ({m.group(0)}) — remove scaling and use booktabs/tabularx")
+        for tm in re.finditer(r"\\begin\{(tabular\*?|tabularx|longtable)\}(?:\{[^}]*\})?\{([^{}]+)\}(.*?)\\end\{\1\}", vis, re.S):
+            spec = tm.group(2)
+            declared = _count_colspec_cols(spec)
+            if declared <= 0:
+                continue
+            body_txt = tm.group(3)
+            max_cols = 0
+            for raw_row in body_txt.split(r"\\"):
+                if r"\multicolumn" in raw_row or not raw_row.strip():
+                    continue
+                amps = len(re.findall(r"(?<!\\)&", raw_row))
+                if amps + 1 > max_cols:
+                    max_cols = amps + 1
+            if max_cols > declared:
+                ln = vis.count("\n", 0, tm.start()) + 1
+                issues.append(
+                    f"{rel}:{ln}: {tm.group(1)} declares {declared} column(s) '{{{spec}}}' but row(s) have {max_cols} columns (Extra alignment tab)"
+                )
         if rel == main_rel:
             pre = vis.partition(r"\begin{document}")[0]
             hpos = pre.find("{hyperref}")
@@ -353,7 +450,7 @@ def static_starter_issues(project_dir, main_rel):
             if hpos != -1 and apos != -1 and hpos < apos:
                 ln = pre.count("\n", 0, hpos) + 1
                 issues.append(f"{rel}:{ln}: hyperref loaded before amsmath — move \\usepackage[hidelinks]{{hyperref}} after amsmath")
-    return issues[:15]
+    return issues[:20]
 
 
 def cmd_init(args):
@@ -370,11 +467,13 @@ def cmd_init(args):
 
     work_root.mkdir(parents=True, exist_ok=True)
     out_root.mkdir(parents=True, exist_ok=True)
+    record_session_start(work_root)
 
     proj_in = detect_project_dir(input_root, args.project)
     project_name = proj_in.name if proj_in else (args.project or None)
     main_rel = None
     mandatory_macros = []
+    mirrored_to_output = False
     if proj_in:
         dst = work_root / proj_in.name
         if dst.exists():
@@ -382,6 +481,12 @@ def cmd_init(args):
             shutil.rmtree(dst)
         shutil.copytree(proj_in, dst)
         make_writable(dst)
+        # Mirror starter editable project to /app/output/<project> immediately so an editable tree exists from turn 1-2
+        out_proj = out_root / proj_in.name
+        if not out_proj.exists():
+            shutil.copytree(proj_in, out_proj)
+            make_writable(out_proj)
+            mirrored_to_output = True
         try:
             main_rel = find_main(dst).relative_to(dst).as_posix()
         except ValueError:
@@ -416,6 +521,7 @@ def cmd_init(args):
         "project": project_name,
         "main_tex": main_rel,
         "work_project": (work_root / project_name).as_posix() if project_name else None,
+        "starter_mirrored_to_output": mirrored_to_output,
         "skeleton_result_written": wrote_skeleton,
         "input_files": input_files[:60],
         "mandatory_class_macros": mandatory_macros,
@@ -423,9 +529,104 @@ def cmd_init(args):
         "constraints": case_data.get("constraints"),
         "available_tools": {k: v for k, v in available_tools.items() if v},
         "missing_tools": [k for k, v in available_tools.items() if not v],
+        "clock": session_clock_status(work_root),
         "run_failures": run_failures,
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_sync(args):
+    """Fast (<0.2s) safety snapshot: mirror a 0-error compiled project + build + diff into /app/output before optional polish."""
+    input_root = Path(args.input).resolve()
+    work_root = Path(args.work).resolve()
+    out_root = Path(args.out).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    build_src = Path(args.build).resolve() if args.build else (work_root / "build")
+    bjson = build_src / "build.json"
+    if not (build_src / "manuscript.pdf").is_file() or not bjson.is_file():
+        print(json.dumps({"status": "skipped", "reason": "No compiled manuscript.pdf / build.json in build dir."}, ensure_ascii=False))
+        return 0
+    try:
+        bdata = json.loads(bjson.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        print(json.dumps({"status": "skipped", "reason": "Unreadable build.json."}, ensure_ascii=False))
+        return 0
+    if bdata.get("errors"):
+        print(json.dumps({"status": "skipped", "reason": "Build still has compiler errors; snapshot skipped."}, ensure_ascii=False))
+        return 0
+
+    proj_in = detect_project_dir(input_root, args.project)
+    project_name = args.project or (proj_in.name if proj_in else None)
+    if not project_name:
+        proj_work = detect_project_dir(work_root, None)
+        project_name = proj_work.name if proj_work else None
+
+    out_proj = None
+    if project_name and (work_root / project_name).is_dir():
+        work_proj = work_root / project_name
+        out_proj = out_root / project_name
+        if out_proj.exists():
+            make_writable(out_proj)
+            shutil.rmtree(out_proj)
+
+        def ignore_aux(parent, names):
+            base = Path(parent)
+            return [s for s in names if s in SKIP_DIRS or s.endswith(AUX_SUFFIXES) or (base / s).is_symlink()]
+
+        shutil.copytree(work_proj, out_proj, ignore=ignore_aux)
+        make_writable(out_proj)
+
+    out_build = out_root / "build"
+    if out_build.exists():
+        make_writable(out_build)
+        shutil.rmtree(out_build)
+    shutil.copytree(build_src, out_build)
+    make_writable(out_build)
+    write_reproducibility_manifest(out_build, project_name)
+
+    diff_text, changed_files = compute_unified_diff(proj_in, out_proj)
+    (out_root / "changes.diff").write_text(diff_text, encoding="utf-8")
+
+    clock = session_clock_status(work_root)
+    existing_pngs = sorted(p.name for p in (out_root / "previews").glob("page-*.png")) if (out_root / "previews").is_dir() else []
+    if clock and clock.get("critical") and existing_pngs:
+        pngs = existing_pngs
+    else:
+        pngs, _prev_err = render_previews(out_build / "manuscript.pdf", out_root / "previews", dpi=150, timeout=45)
+
+    # Refresh ONLY artifact path fields in result.json; preserve every field authored by the model
+    result_path = out_root / "result.json"
+    if result_path.is_file():
+        try:
+            res = json.loads(result_path.read_text(encoding="utf-8"))
+            if project_name and "editable_project" in res and not res["editable_project"]:
+                res["editable_project"] = project_name
+            if "pdf" in res:
+                res["pdf"] = "build/manuscript.pdf"
+            if "pdf_path" in res:
+                res["pdf_path"] = "build/manuscript.pdf"
+            if "build_report" in res:
+                res["build_report"] = "build/build.json"
+            if "changes_diff" in res:
+                res["changes_diff"] = "changes.diff"
+            if pngs and "previews" in res:
+                res["previews"] = [f"previews/{name}" for name in pngs] if isinstance(res["previews"], list) else "previews/"
+            result_path.write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    clk_str = f" | elapsed {clock['elapsed_s']}/{clock['budget_s']} s" if clock else ""
+    out_obj = {
+        "status": "synced",
+        "editable_project": project_name,
+        "pdf": "build/manuscript.pdf",
+        "previews_count": len(pngs),
+        "diff_changed_files": changed_files,
+        "clock": clock,
+        "summary": f"Synced 0-error build to {out_root.as_posix()} (project={project_name}, pdf=build/manuscript.pdf, previews={len(pngs)}, diff_files={changed_files}){clk_str}",
+    }
+    print(json.dumps(out_obj, ensure_ascii=False))
     return 0
 
 
@@ -481,7 +682,12 @@ def cmd_finalize(args):
     diff_path.write_text(diff_text, encoding="utf-8")
     delivered["changes_diff"] = "changes.diff"
 
-    pngs, preview_err = render_previews(out_build / "manuscript.pdf", out_root / "previews", dpi=args.dpi, timeout=args.timeout)
+    clock = session_clock_status(work_root)
+    existing_pngs = sorted(p.name for p in (out_root / "previews").glob("page-*.png")) if (out_root / "previews").is_dir() else []
+    if clock and clock.get("critical") and existing_pngs:
+        pngs, preview_err = existing_pngs, None
+    else:
+        pngs, preview_err = render_previews(out_build / "manuscript.pdf", out_root / "previews", dpi=args.dpi, timeout=args.timeout)
     if pngs:
         delivered["previews"] = [f"previews/{name}" for name in pngs]
     elif preview_err:
@@ -515,6 +721,7 @@ def cmd_finalize(args):
         "delivered": delivered,
         "diff_changed_files": changed_files,
         "previews_count": len(pngs),
+        "clock": clock,
         "run_failures": run_failures,
         "handoff": handoff_report,
         "source_audit": source_audit_report,
@@ -537,6 +744,14 @@ def main():
     p_init.add_argument("--project", help="optional project subdirectory name under --input")
     p_init.add_argument("--force", action="store_true", help="overwrite existing result.json even if completed")
 
+    p_sync = sub.add_parser("sync", help="Fast safety snapshot of a 0-error compiled project, build, and changes.diff into --out.")
+    p_sync.add_argument("--case", required=False)
+    p_sync.add_argument("--input", required=True)
+    p_sync.add_argument("--work", required=True)
+    p_sync.add_argument("--out", required=True)
+    p_sync.add_argument("--project", help="optional project subdirectory name")
+    p_sync.add_argument("--build", help="optional build directory path (default: <work>/build)")
+
     p_fin = sub.add_parser("finalize", help="Copy editable tree & build metadata, compute changes.diff, render previews, write reproducibility.md, and validate result.json.")
     p_fin.add_argument("--case", required=True)
     p_fin.add_argument("--input", required=True)
@@ -552,6 +767,8 @@ def main():
     try:
         if args.cmd == "init":
             return cmd_init(args)
+        if args.cmd == "sync":
+            return cmd_sync(args)
         return cmd_finalize(args)
     except PermissionError as exc:
         print(json.dumps({"status": "permission_denied", "run_failures": [f"Permission denied: {exc}"]}, ensure_ascii=False, indent=2))

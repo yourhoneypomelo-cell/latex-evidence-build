@@ -39,7 +39,7 @@ def runtime_secret_literals():
 WHITELIST_TREES = (
     ("submission", "submission"),
     (".tmp/variants/autopipe", "variants/autopipe"),
-    (".tmp/variants/ultralean", "variants/ultralean"),
+    (".tmp/variants/visual", "variants/visual"),
     ("tests", "tests"),
 )
 WHITELIST_FILES = (
@@ -67,15 +67,15 @@ ROOT_GITATTRIBUTES = """* text=auto eol=lf
 *.pdf binary
 """
 
-ROOT_README = f"""# `latex-evidence-build` (v6.0) — Scientific LaTeX Authoring, Compilation & Verification Skill
+ROOT_README = f"""# `latex-evidence-build` (v6.3) — Scientific LaTeX Authoring, Compilation & Verification Skill
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 `latex-evidence-build` 是一个面向 **Bohrium Playground · 写作13｜LaTeX 写作与编译**（`product-arena-07-865de7e4`）并可独立复用于任意支持 Agent Skills 的框架（DeepSeek Harness / Claude Code / Codex / Antigravity）的科研 LaTeX 写作、源数据统计审计、多错误根因编译诊断、双语学术校对与可复现交付 Skill。
 
 **主推提交的旗舰 Skill 本体即为 [`submission/`](submission/) 目录**（入口 [`submission/SKILL.md`](submission/SKILL.md)，人类使用与复用手册 [`submission/README.md`](submission/README.md)，100 分自查评分表与本地对照基准摘要 [`submission/RUBRIC_CHECKLIST.md`](submission/RUBRIC_CHECKLIST.md)）。同时提供 2 个正交架构变体目录：
-- [`variants/autopipe/`](variants/autopipe/)：超精炼 3 步确定性流水线变体（强引导、零方差、面向中低档位模型与严格 3×3 稳定评测）
-- [`variants/ultralean/`](variants/ultralean/)：60 行极简高自主变体（保留核心编译诊断、静态/PDF 校对与合同校验，面向强推理基座与非常规任务形态）
+- [`variants/autopipe/`](variants/autopipe/)：超精炼 3 步确定性流水线变体（强引导、零方差、内置 `deliver.py sync` 零丢失快照与严格抛光步数上限）
+- [`variants/visual/`](variants/visual/)：安全交付后 1 轮有界多模态视觉复核变体（先完成全量 `deliver.py finalize` 落盘，再对 `previews/page-*.png` 做至多 1 轮视觉版式复查）
 
 ## 核心能力（六大方向）
 
